@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
+#include <unistd.h>
 
 /* ------------- process/thread mechanism design&implementation -------------
 (an simplified Linux process/thread mechanism )
@@ -81,6 +82,11 @@ void kernel_thread_entry(void);
 void forkrets(struct trapframe *tf);
 void switch_to(struct context *from, struct context *to);
 
+//lab4 请补充你在lab4中的代码
+
+//lab5 function2 YOUR CODE update alloc_proc
+
+
 // set_proc_name - set the name of proc
 char *
 set_proc_name(struct proc_struct *proc, const char *name)
@@ -96,6 +102,40 @@ get_proc_name(struct proc_struct *proc)
     static char name[PROC_NAME_LEN + 1];
     memset(name, 0, sizeof(name));
     return memcpy(name, proc->name, PROC_NAME_LEN);
+}
+
+// set_links - set the relation links of process
+static void
+set_links(struct proc_struct *proc)
+{
+    list_add(&proc_list, &(proc->list_link));
+    proc->yptr = NULL;
+    if ((proc->optr = proc->parent->cptr) != NULL)
+    {
+        proc->optr->yptr = proc;
+    }
+    proc->parent->cptr = proc;
+    nr_process++;
+}
+
+// remove_links - clean the relation links of process
+static void
+remove_links(struct proc_struct *proc)
+{
+    list_del(&(proc->list_link));
+    if (proc->optr != NULL)
+    {
+        proc->optr->yptr = proc->yptr;
+    }
+    if (proc->yptr != NULL)
+    {
+        proc->yptr->optr = proc->optr;
+    }
+    else
+    {
+        proc->parent->cptr = proc->optr;
+    }
+    nr_process--;
 }
 
 // get_pid - alloc a unique pid for process
@@ -142,6 +182,10 @@ get_pid(void)
 }
 
 
+
+
+
+
 // forkret -- the first kernel entry point of a new thread/process
 // NOTE: the addr of forkret is setted in copy_thread function
 //       after switch_to, the current proc will execute here.
@@ -158,13 +202,20 @@ hash_proc(struct proc_struct *proc)
     list_add(hash_list + pid_hashfn(proc->pid), &(proc->hash_link));
 }
 
+// unhash_proc - delete proc from proc hash_list
+static void
+unhash_proc(struct proc_struct *proc)
+{
+    list_del(&(proc->hash_link));
+}
+
 // find_proc - find proc frome proc hash_list according to pid
 struct proc_struct *
 find_proc(int pid)
 {
     if (0 < pid && pid < MAX_PID)
     {
-        list_entry_t *list = hash_list + pid_hashfn(pid), *le = list; // 根据pid找到对应的哈希桶
+        list_entry_t *list = hash_list + pid_hashfn(pid), *le = list;
         while ((le = list_next(le)) != list)
         {
             struct proc_struct *proc = le2proc(le, hash_link);
@@ -177,16 +228,17 @@ find_proc(int pid)
     return NULL;
 }
 
+//lab5 function2 YOUR CODE update kernel_thread
+
 
 // setup_kstack - alloc pages with size KSTACKPAGE as process kernel stack
 static int
 setup_kstack(struct proc_struct *proc)
 {
-    // 申请8KiB空间
     struct Page *page = alloc_pages(KSTACKPAGE);
     if (page != NULL)
     {
-        proc->kstack = (uintptr_t)page2kva(page); // 取得这段内存对应的内核虚拟地址
+        proc->kstack = (uintptr_t)page2kva(page);
         return 0;
     }
     return -E_NO_MEM;
@@ -199,198 +251,64 @@ put_kstack(struct proc_struct *proc)
     free_pages(kva2page((void *)(proc->kstack)), KSTACKPAGE);
 }
 
-
-// do_exit - called by sys_exit
-//   1. call exit_mmap & put_pgdir & mm_destroy to free the almost all memory space of process
-//   2. set process' state as PROC_ZOMBIE, then call wakeup_proc(parent) to ask parent reclaim itself.
-//   3. call scheduler to switch to other process
-int do_exit(int error_code)
-{
-    panic("process exit!!.\n");
-}
-
-// init_main - the second kernel thread used to create user_main kernel threads
+// setup_pgdir - alloc one page as PDT
 static int
-init_main(void *arg)
+setup_pgdir(struct mm_struct *mm)
 {
-    cprintf("this initproc, pid = %d, name = \"%s\"\n", current->pid, get_proc_name(current));
-    cprintf("To U: \"%s\".\n", (const char *)arg);
-    cprintf("To U: \"en.., Bye, Bye. :)\"\n");
-    return 0;
-}
-
-//LAB4 function2 2412414
-static struct proc_struct *
-alloc_proc(void)
-{
-    // kmalloc() 申请一块足够存放 proc_struct 的内存，返回其地址
-    struct proc_struct *proc = kmalloc(sizeof(*proc));
-    if (proc == NULL)
-    {
-        return NULL;
-    }
-    // 将整个控制块清零得到初始值
-    memset(proc, 0, sizeof(*proc));
-    proc->state = PROC_UNINIT;
-    proc->pid = -1;
-    proc->pgdir = boot_pgdir_pa; // 使用已建立的内核根页表，这里保存的是根页表物理地址
-    list_init(&proc->list_link);
-    list_init(&proc->hash_link);
-    return proc;
-}
-
-static int
-copy_mm(uint32_t clone_flags, struct proc_struct *proc)
-{
-    // alloc_proc() already gives kernel threads the shared boot page table.
-    (void)clone_flags;
-    (void)proc;
-    return 0;
-}
-
-static void
-copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf)
-{
-    proc->tf = (struct trapframe *)(proc->kstack + KSTACKSIZE) - 1; // 在栈顶留出中断帧空间
-    *proc->tf = *tf;
-    proc->tf->gpr.a0 = 0;
-    proc->tf->gpr.sp = esp != 0 ? esp : (uintptr_t)proc->tf;
-    // 准备首次上下文切换的入口和栈
-    proc->context.ra = (uintptr_t)forkret;
-    proc->context.sp = (uintptr_t)proc->tf;
-}
-
-// 我们用复制进程的方式来创建新的进程
-int
-do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
-{
-    if (nr_process >= MAX_PROCESS)
-    {
-        return -E_NO_FREE_PROC;
-    }
-    // 分配进程控制块
-    struct proc_struct *proc = alloc_proc();
-    if (proc == NULL)
+    struct Page *page;
+    if ((page = alloc_page()) == NULL)
     {
         return -E_NO_MEM;
     }
-    proc->parent = current;
-    // 分配独立的内核栈
-    int ret = setup_kstack(proc);
-    if (ret != 0)
-    {
-        goto free_proc;
-    }
-    // 处理地址空间
-    ret = copy_mm(clone_flags, proc);
-    if (ret != 0)
-    {
-        goto free_kstack;
-    }
-    // 准备新线程第一次运行的现场
-    copy_thread(proc, stack, tf);
-    // 保存当前中断状态，分配合法pid，加入全局线程链表
-    bool intr_flag;
-    local_intr_save(intr_flag);
-    int pid = get_pid();
-    proc->pid = pid;
-    hash_proc(proc);
-    list_add(&proc_list, &proc->list_link);
-    nr_process++;
-    local_intr_restore(intr_flag);
-    // 唤醒线程
-    wakeup_proc(proc);
-    return pid;
+    pde_t *pgdir = page2kva(page);
+    memcpy(pgdir, boot_pgdir_va, PGSIZE);
 
-free_kstack:
-    put_kstack(proc);
-free_proc:
-    kfree(proc);
-    return ret;
+    mm->pgdir = pgdir;
+    return 0;
 }
 
-// kernel_thread() 准备一个内核线程的初始执行现场，再调用 do_fork() 创建线程、
-// fn是线程要执行的函数，arg是传给fn的参数，clone_flags是创建选项，控制资源共享等行为
-int
-kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags)
+// put_pgdir - free the memory space of PDT
+static void
+put_pgdir(struct mm_struct *mm)
 {
-    struct trapframe tf = {0}; // 初始构造一个现场
-    tf.gpr.s0 = (uintptr_t)fn;
-    tf.gpr.s1 = (uintptr_t)arg;
-    tf.epc = (uintptr_t)kernel_thread_entry; // 见 entry.S
-    tf.status = (read_csr(sstatus) | SSTATUS_SPP | SSTATUS_SPIE) & ~(uintptr_t)SSTATUS_SIE; // 恢复初始现场期间：SIE = 0。执行 sret 后：进入 S 模式，SIE = 1
-
-    return do_fork(clone_flags | CLONE_VM, 0, &tf);
+    free_page(kva2page(mm->pgdir));
 }
 
-void
-proc_init(void)
-{
-    // 准备线程名称
-    static const char idle_name[PROC_NAME_LEN + 1] = "idle";
-    static const char init_name[PROC_NAME_LEN + 1] = "init";
-    // 初始化进程链表头节点，然后初始化哈希链表的每个桶
-    // 每个桶都是一条循环双向链表，后续可以通过 PID 找到所属桶，再在桶中查找控制块
-    list_init(&proc_list);
-    for (size_t i = 0; i < HASH_LIST_SIZE; i++)
-    {
-        list_init(&hash_list[i]);
-    }
-    // 分配并初始化控制块
-    idleproc = alloc_proc();
-    if (idleproc == NULL)
-    {
-        panic("cannot allocate idleproc\n");
-    }
-    // 初始设置：指定pid为0，设置为可运行状态，复用启动栈，请求一次调度，设置名称，增加线程数量，登记为当前线程
-    idleproc->pid = 0;
-    idleproc->state = PROC_RUNNABLE;
-    idleproc->kstack = (uintptr_t)bootstack;
-    idleproc->need_resched = 1;
-    set_proc_name(idleproc, idle_name);
-    nr_process++;
-    current = idleproc;
+//lab5 function3 YOUR CODE update copy_mm
 
-    int pid = kernel_thread(init_main, "Hello world!!", 0);
-    if (pid <= 0)
-    {
-        panic("cannot create initproc (error %d)\n", pid);
-    }
-    initproc = find_proc(pid);
-    if (initproc == NULL)
-    {
-        panic("cannot find initproc (pid %d)\n", pid);
-    }
-    set_proc_name(initproc, init_name);
-}
 
-//LAB4 function3 2412677
-void proc_run(struct proc_struct *proc)
-{
-    if (proc == current)
-    {
-        return;
-    }
 
-    bool intr_flag;
-    local_intr_save(intr_flag);
-    struct proc_struct *prev = current;
-    current = proc;
-    // 设置 CPU 的分页控制寄存器
-    write_csr(satp, ((uintptr_t)SATP_MODE_SV39 << 60) |
-                    (proc->pgdir >> RISCV_PGSHIFT));
-    flush_tlb();
-    switch_to(&prev->context, &proc->context);
-    local_intr_restore(intr_flag);
-}
+//lab5 function2 YOUR CODE
 
-void cpu_idle(void)
-{
-    while (1)
-    {
-        if (current->need_resched)
-        {
-            schedule();
-        }
-    }
-}
+
+//lab5 function3 YOUR CODE
+
+
+//lab5 function4 YOUR CODE
+
+
+#define __KERNEL_EXECVE(name, binary, size) ({           \
+    cprintf("kernel_execve: pid = %d, name = \"%s\".\n", \
+            current->pid, name);                         \
+    kernel_execve(name, binary, (size_t)(size));         \
+})
+
+#define KERNEL_EXECVE(x) ({                                    \
+    extern unsigned char _binary_obj___user_##x##_out_start[], \
+        _binary_obj___user_##x##_out_size[];                   \
+    __KERNEL_EXECVE(#x, _binary_obj___user_##x##_out_start,    \
+                    _binary_obj___user_##x##_out_size);        \
+})
+
+#define __KERNEL_EXECVE2(x, xstart, xsize) ({   \
+    extern unsigned char xstart[], xsize[];     \
+    __KERNEL_EXECVE(#x, xstart, (size_t)xsize); \
+})
+
+#define KERNEL_EXECVE2(x, xstart, xsize) __KERNEL_EXECVE2(x, xstart, xsize)
+
+
+//lab5 function2 YOUR CODE
+
+
+
