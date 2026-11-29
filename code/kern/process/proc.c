@@ -85,6 +85,28 @@ void switch_to(struct context *from, struct context *to);
 //lab4 请补充你在lab4中的代码
 
 //lab5 function2 YOUR CODE update alloc_proc
+//LAB4 function2 2412414
+// 申请并初始化一个 PCB，交给后续创建流程。
+static struct proc_struct *
+alloc_proc(void)
+{
+    // 申请一个 PCB。内存不足时，把失败交给调用方处理。
+    struct proc_struct *proc = kmalloc(sizeof(*proc));
+    if (proc == NULL)
+    {
+        return NULL;
+    }
+
+    // 清除旧数据，再填上有特殊含义的初值。
+    memset(proc, 0, sizeof(*proc));   // 把整个 PCB 清零，避免留下旧数据。
+    proc->state = PROC_UNINIT;        // 线程还在创建中，暂时不能被调度。
+    proc->pid = -1;                   // 用 -1 表示还没有分配正式的 PID。
+    proc->pgdir = boot_pgdir_pa;      // 记录启动根页表的物理地址，内核线程共享这份页表。
+    // 先把两个链表节点设为独立状态，等创建完成后再登记。
+    list_init(&proc->list_link);
+    list_init(&proc->hash_link);
+    return proc;
+}
 
 
 // set_proc_name - set the name of proc
@@ -195,6 +217,23 @@ forkret(void)
     forkrets(current->tf);
 }
 
+// 准备第一次切换时要恢复的寄存器现场。
+static void
+copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf)
+{
+    // 在子线程内核栈顶留出空间，把临时中断帧复制进去。
+    proc->tf = (struct trapframe *)(proc->kstack + KSTACKSIZE) - 1;
+    *proc->tf = *tf;
+    // 把子线程的返回值设为 0。
+    proc->tf->gpr.a0 = 0;
+    // 设置 sret 之后实际使用的栈指针。未提供 esp 时，从中断帧起始地址向低地址用栈。
+    proc->tf->gpr.sp = esp != 0 ? esp : (uintptr_t)proc->tf;
+
+    // 让 switch_to 恢复后先进入 forkret。此时的 sp 指向中断帧，方便恢复寄存器。
+    proc->context.ra = (uintptr_t)forkret;
+    proc->context.sp = (uintptr_t)proc->tf;
+}
+
 // hash_proc - add proc into proc hash_list
 static void
 hash_proc(struct proc_struct *proc)
@@ -229,6 +268,22 @@ find_proc(int pid)
 }
 
 //lab5 function2 YOUR CODE update kernel_thread
+// 把要执行的函数和参数打包起来，再交给 do_fork 创建线程。
+int
+kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags)
+{
+    // 先准备一份空的临时中断帧。
+    struct trapframe tf = {0};
+    // 汇编入口用 s0 找到线程函数，用 s1 取出传给函数的参数。
+    tf.gpr.s0 = (uintptr_t)fn;
+    tf.gpr.s1 = (uintptr_t)arg;
+    // sret 会先跳到统一的汇编入口，再由它调用线程函数。
+    tf.epc = (uintptr_t)kernel_thread_entry;
+    // SPP 让线程进入 S 态，SPIE 让 sret 恢复中断使能。恢复现场期间保持 SIE 为 0。
+    tf.status = (read_csr(sstatus) | SSTATUS_SPP | SSTATUS_SPIE) & ~(uintptr_t)SSTATUS_SIE;
+    // 共享内核页表，并让子线程使用自己的栈。do_fork 会保存一份中断帧副本。
+    return do_fork(clone_flags | CLONE_VM, 0, &tf);
+}
 
 
 // setup_kstack - alloc pages with size KSTACKPAGE as process kernel stack
@@ -275,6 +330,12 @@ put_pgdir(struct mm_struct *mm)
 }
 
 //lab5 function3 YOUR CODE update copy_mm
+// Lab 4 baseline: only a parent without a user address space can fork.
+static int
+copy_mm(uint32_t clone_flags, struct proc_struct *proc)
+{
+    return current->mm == NULL ? 0 : -E_INVAL;
+}
 
 
 
@@ -282,6 +343,62 @@ put_pgdir(struct mm_struct *mm)
 
 
 //lab5 function3 YOUR CODE
+// 分配线程所需的资源，准备好以后再登记和唤醒。
+int
+do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
+{
+    // 进程数达到上限时，在分配资源前返回错误。
+    if (nr_process >= MAX_PROCESS)
+    {
+        return -E_NO_FREE_PROC;
+    }
+
+    // 分配子线程的 PCB，并记下创建它的当前线程。
+    struct proc_struct *proc = alloc_proc();
+    if (proc == NULL)
+    {
+        return -E_NO_MEM;
+    }
+    proc->parent = current;
+
+    // 给子线程分配内核栈。失败时只需释放 PCB。
+    int ret = setup_kstack(proc);
+    if (ret != 0)
+    {
+        goto free_proc;
+    }
+    // 处理地址空间。失败时需要释放已经分配的栈和 PCB。
+    ret = copy_mm(clone_flags, proc);
+    if (ret != 0)
+    {
+        goto free_kstack;
+    }
+    // 在子线程自己的栈上准备首次运行现场。
+    copy_thread(proc, stack, tf);
+
+    // 暂时关闭本地中断，让 PID 分配、登记和计数更新在同一个临界区完成。
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    int pid = get_pid();
+    proc->pid = pid;
+    // 哈希表用于按 PID 查找，普通进程链表用于调度。
+    hash_proc(proc);
+    set_links(proc);
+    // 恢复进入临界区前的中断状态。
+    local_intr_restore(intr_flag);
+
+    // 登记完成后将线程设为可运行，并把 PID 返回给创建者。
+    wakeup_proc(proc);
+    return pid;
+
+// 失败时按取得资源的相反顺序释放。只有栈已经分配成功时才走到这里。
+free_kstack:
+    put_kstack(proc);
+// 释放 PCB，保留原来的错误码。
+free_proc:
+    kfree(proc);
+    return ret;
+}
 
 
 //lab5 function4 YOUR CODE
@@ -310,5 +427,89 @@ put_pgdir(struct mm_struct *mm)
 
 //lab5 function2 YOUR CODE
 
+// Lab 4 init thread entry, to be extended with the Lab 5 user process startup.
+static int
+init_main(void *arg)
+{
+    cprintf("this initproc, pid = %d, name = \"%s\"\n", current->pid, get_proc_name(current));
+    cprintf("To U: \"%s\".\n", (const char *)arg);
+    cprintf("To U: \"en.., Bye, Bye. :)\"\n");
+    return 0;
+}
 
+// 在启动时建立空闲线程 idleproc 和第一个普通内核线程 initproc。
+void
+proc_init(void)
+{
+    // 名称数组补足长度，供 set_proc_name 按固定长度读取。
+    static const char idle_name[PROC_NAME_LEN + 1] = "idle";
+    static const char init_name[PROC_NAME_LEN + 1] = "init";
 
+    // 先初始化普通进程链表和 PID 哈希表的每个桶。
+    list_init(&proc_list);
+    for (size_t i = 0; i < HASH_LIST_SIZE; i++)
+    {
+        list_init(&hash_list[i]);
+    }
+
+    // 给正在运行的启动代码分配一个 PCB，作为空闲线程。
+    idleproc = alloc_proc();
+    if (idleproc == NULL)
+    {
+        panic("cannot allocate idleproc\n");
+    }
+    // 空闲线程使用保留的 PID 0，并继续使用启动时已有的栈。
+    idleproc->pid = 0;
+    idleproc->state = PROC_RUNNABLE;
+    idleproc->kstack = (uintptr_t)bootstack;
+    // 请求稍后的 cpu_idle 发起第一次调度。
+    idleproc->need_resched = 1;
+    set_proc_name(idleproc, idle_name);
+    // 把空闲线程也计入总数，再把当前执行流标记为 idleproc。
+    nr_process++;
+    current = idleproc;
+
+    // 创建运行 init_main 的线程。此时 current 是 idleproc，因此它会成为父线程。
+    int pid = kernel_thread(init_main, "Hello world!!", 0);
+    if (pid <= 0)
+    {
+        panic("cannot create initproc (error %d)\n", pid);
+    }
+    // 用返回的 PID 找到新线程的 PCB，再设置名称。
+    initproc = find_proc(pid);
+    if (initproc == NULL)
+    {
+        panic("cannot find initproc (pid %d)\n", pid);
+    }
+    set_proc_name(initproc, init_name);
+}
+
+//LAB4 function3 2412677
+void proc_run(struct proc_struct *proc)
+{
+    if (proc == current)
+    {
+        return;
+    }
+
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    struct proc_struct *prev = current;
+    current = proc;
+    write_csr(satp, ((uintptr_t)SATP_MODE_SV39 << 60) |
+                    (proc->pgdir >> RISCV_PGSHIFT));
+    flush_tlb();
+    switch_to(&prev->context, &proc->context);
+    local_intr_restore(intr_flag);
+}
+
+void cpu_idle(void)
+{
+    while (1)
+    {
+        if (current->need_resched)
+        {
+            schedule();
+        }
+    }
+}
