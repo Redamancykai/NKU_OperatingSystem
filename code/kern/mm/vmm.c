@@ -217,7 +217,7 @@ int dup_mmap(struct mm_struct *to, struct mm_struct *from)
 
         // Track the range before copying so exit_mmap can reclaim a partial copy.
         insert_vma_struct(to, dst);
-        int ret = copy_range(to->pgdir, from->pgdir, src->vm_start, src->vm_end, 0);
+        int ret = copy_range(to->pgdir, from->pgdir, src->vm_start, src->vm_end);
         if (ret != 0)
         {
             return ret;
@@ -255,11 +255,98 @@ bool copy_from_user(struct mm_struct *mm, void *dst, const void *src, size_t len
     return 1;
 }
 
-bool copy_to_user(struct mm_struct *mm, void *dst, const void *src, size_t len)
+bool user_mem_mapped(struct mm_struct *mm, uintptr_t addr, size_t len, bool write)
 {
-    if (!user_mem_check(mm, (uintptr_t)dst, len, 1))
+    if (mm == NULL || mm->pgdir == NULL || len > (uintptr_t)-1 - addr ||
+        !user_mem_check(mm, addr, len, write))
     {
         return 0;
+    }
+
+    const pte_t required = PTE_V | PTE_U | PTE_R;
+    const uintptr_t end = addr + len;
+    for (uintptr_t va = ROUNDDOWN(addr, PGSIZE); va < end; va += PGSIZE)
+    {
+        pte_t *pte = get_pte(mm->pgdir, va, 0);
+        if (pte == NULL || (*pte & required) != required ||
+            (write && !(*pte & (PTE_W | PTE_COW))))
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int resolve_cow(struct mm_struct *mm, uintptr_t addr)
+{
+    if (mm == NULL || mm->pgdir == NULL || !user_mem_check(mm, addr, 1, 1))
+    {
+        return -E_INVAL;
+    }
+
+    // On this single-hart kernel, keep the refcount check and PTE update together.
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    int ret = -E_INVAL;
+    uintptr_t va = ROUNDDOWN(addr, PGSIZE);
+    pte_t *pte = get_pte(mm->pgdir, va, 0);
+    const pte_t required = PTE_V | PTE_U | PTE_R | PTE_COW;
+    if (pte == NULL || (*pte & (required | PTE_W)) != required)
+    {
+        goto out;
+    }
+
+    struct Page *page = pte2page(*pte);
+    uint32_t perm = (*pte & PTE_FLAG_MASK & ~PTE_COW) | PTE_W;
+    if (page_ref(page) == 1)
+    {
+        ret = page_insert(mm->pgdir, page, va, perm);
+        goto out;
+    }
+
+    struct Page *private_page = alloc_page();
+    if (private_page == NULL)
+    {
+        ret = -E_NO_MEM;
+        goto out;
+    }
+    memcpy(page2kva(private_page), page2kva(page), PGSIZE);
+    ret = page_insert(mm->pgdir, private_page, va, perm);
+    if (ret != 0)
+    {
+        free_page(private_page);
+    }
+
+out:
+    local_intr_restore(intr_flag);
+    return ret;
+}
+
+bool copy_to_user(struct mm_struct *mm, void *dst, const void *src, size_t len)
+{
+    uintptr_t start = (uintptr_t)dst;
+    if (mm == NULL)
+    {
+        if (!user_mem_check(NULL, start, len, 1))
+        {
+            return 0;
+        }
+    }
+    else
+    {
+        if (!user_mem_mapped(mm, start, len, 1))
+        {
+            return 0;
+        }
+        // Prepare every page before copying any bytes of the caller's data.
+        for (uintptr_t va = ROUNDDOWN(start, PGSIZE); va < start + len; va += PGSIZE)
+        {
+            pte_t *pte = get_pte(mm->pgdir, va, 0);
+            if ((*pte & PTE_COW) && resolve_cow(mm, va) != 0)
+            {
+                return 0;
+            }
+        }
     }
     memcpy(dst, src, len);
     return 1;

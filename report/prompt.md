@@ -293,3 +293,73 @@ int do_kill(int pid);
 - **Post-Condition · 无效目标**　PID 无效、查无目标或目标为 `idleproc`、`initproc` 时，返回 `-E_INVAL`。
 - **Post-Condition · 重复请求或已退出**　目标已设置 `PF_EXITING` 或已经处于 `PROC_ZOMBIE` 时，返回 `-E_KILLED`。
 - **Requirements**　在同一段本地中断保护下完成目标查找、状态判断、标志修改和必要的唤醒。目标进程的退出及清理由其自身的安全检查点触发。联调时确认两条路径：忙循环用户进程能通过时钟中断回到内核检查退出请求，因终止请求而被唤醒的 `do_wait` 能及时检查 `PF_EXITING` 并进入 `do_exit(-E_KILLED)`。
+
+# 扩展练习 Challenge
+
+### 负责人：郑奕杰 2412677
+
+[PROMPT]
+
+**任务**　在 `code` 中为普通用户进程 `fork` 实现写时复制（COW）。修改 `kern/mm/pmm.c` 与 `kern/mm/vmm.c` 处理共享映射和首次写入，修改 `kern/trap/trap.c` 接入用户态写页故障，调整 `kern/syscall/syscall.c` 的用户缓冲区预检。同步更新相关头文件。`CLONE_VM` 沿用共享地址空间的原有语义。
+
+**操作要求**　直接修改项目文件。沿用现有页表、引用计数和进程回收接口，可以调整队友已经实现的相关路径。保留原有评分标准和用例。新增独立的用户测试与 GDB 检查脚本，观测物理页号、页表权限和引用计数。
+
+**输出要求**　交付 COW 实现、测试以及可复查的运行结果。改动前运行 `make grade GDB=gdb-multiarch` 保存基线，用页表断言确认原版会立即复制。改动后用相同命令重跑 13 个原有用例，并检查父写、子写、多代 `fork`、只读页、跨页写回、分配失败与资源回收。
+
+[RELY]
+
+- `kern/mm/mmu.h` 定义 `PGSIZE`、`PTE_V`、`PTE_U`、`PTE_R` 和 `PTE_W`。`PTE_SOFT` 是 Sv39 的软件保留位掩码，可从中选择一位作为 `PTE_COW`。
+- `struct Page.ref` 记录物理页映射引用。`get_pte(..., 0)` 查询现有页表项，`pte2page()` 取得页描述符。`page_insert()` 建立或替换映射，负责引用计数及 TLB 同步。解除用户映射后，最后一个引用释放时回收物理页。
+- `struct mm_struct.pgdir` 是根页表。VMA 以 `vm_start`、`vm_end`、`vm_flags` 记录范围和权限。`user_mem_check()` 检查整个地址范围的 VMA 权限，并限制对栈底保护页的写入。
+- `copy_mm()` 为普通 `fork` 创建独立用户地址空间，然后调用 `dup_mmap()`。失败时沿已有路径回收子进程的部分映射和页表。
+- `struct trapframe` 的 `cause`、`tval`、`epc` 分别提供异常原因、故障地址和被中断的指令地址。用户态 store page fault 的原因为 `CAUSE_STORE_PAGE_FAULT`。
+- `sys_wait()` 预检退出码缓冲区，`do_wait()` 通过 `copy_to_user()` 写回。写回成功后才摘除并释放待回收的子进程。
+
+[GUARANTEE]
+
+```c
+/* kern/mm/pmm.c */
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end);
+
+/* kern/mm/vmm.c */
+int dup_mmap(struct mm_struct *to, struct mm_struct *from);
+int resolve_cow(struct mm_struct *mm, uintptr_t addr);
+bool user_mem_mapped(struct mm_struct *mm, uintptr_t addr, size_t len, bool write);
+bool copy_to_user(struct mm_struct *mm, void *dst, const void *src, size_t len);
+
+/* kern/trap/trap.c */
+void exception_handler(struct trapframe *tf);
+
+/* kern/syscall/syscall.c */
+static int sys_wait(uint64_t arg[]);
+static int sys_exec(uint64_t arg[]);
+```
+
+在页表头文件声明 COW 标记。新增 `user/cowtest.c` 和 `tools/check_cow_pages.py`。文件内部辅助函数使用 `static`。`sys_exec()` 继续按原语义验证用户提供的可读数据。
+
+[SPECIFICATION]
+
+### `dup_mmap()` 与 `copy_range()`
+
+- **Pre-Condition**　普通 `fork` 已提供相互独立的根页表。源 VMA 的范围合法且按页对齐，目标地址空间尚未发布。
+- **Post-Condition**　目标 VMA 保留源范围和权限，已有用户映射在同一虚拟地址处共享对应物理页。每建立一个子映射增加一次引用。未映射的地址保持未映射。
+- **Case 1**　源页原本可写时，父子两边都撤销写权限并设置 COW 标记。降权完成后，父进程的 TLB 与页表权限一致。
+- **Case 2**　源页已标记 COW 时延续该状态。真正只读的源映射保留只读属性。
+- **Case 3**　VMA 或页表分配失败时返回错误。目标中已建立的映射都归属于已登记的 VMA，可由既有清理路径释放。父进程仍能读写原本允许写入的页。
+
+### `resolve_cow()` 与 `exception_handler()`
+
+- **Pre-Condition**　`resolve_cow()` 接收待写入的用户地址。能够解除 COW 的映射必须位于允许写入的 VMA，且叶 PTE 有效，允许用户读，处于带 COW 标记的只读状态。
+- **Post-Condition**　成功时写入者得到可写、无 COW 标记的映射。其他进程仍看到旧值。非法地址或权限错误返回 `-E_INVAL`，物理页分配失败返回 `-E_NO_MEM`，原映射及内容保留。
+- **Case 1**　物理页仍被多个映射引用时，写入者取得同内容的新物理页，旧页引用数减一。
+- **Case 2**　映射只持有最后一个引用时，在原物理页上恢复写权限。
+- **Case 3**　用户态写页故障处理成功时，`exception_handler()` 保留 `epc` 以重试写指令。处理失败时继续执行既有用户异常退出逻辑。
+- **Requirements**　在单 hart 执行条件下保护引用计数检查和页表更新。更新后的权限通过 TLB 同步生效，用户态 `ecall` 沿用原有处理。
+
+### `user_mem_mapped()`、`copy_to_user()` 与系统调用入口
+
+- **Pre-Condition**　系统调用传入地址和长度。写回以调用者当前地址空间为目标，缓冲区可以跨页。
+- **Post-Condition**　预检检查地址溢出、VMA 权限及范围覆盖的实际用户映射。读检查要求实际可读。写检查接受实际可写的页或具备合法写权限的 COW 页。
+- **Case 1**　全部目标页能够写入时，先准备各页的映射，再写入完整数据。共享页的其他持有者保留原值。
+- **Case 2**　存在非法页或准备可写映射失败时，`copy_to_user()` 返回失败，目标缓冲区不出现部分写入。`waitpid` 保留待回收的子进程，调用者可以用合法地址重试。
+- **Requirements**　缓冲区预检不分配页面。`sys_exec()` 保留对名称和 ELF 内容的可读映射检查，`sys_wait()` 保留空退出码指针的既有语义。

@@ -31,6 +31,7 @@ uintptr_t boot_pgdir_pa;
 // physical memory management
 const struct pmm_manager *pmm_manager;
 
+static void sync_page_table(pde_t *pgdir, uintptr_t la, bool directory_changed);
 static void check_alloc_page(void);
 static void check_pgdir(void);
 static void check_boot_pgdir(void);
@@ -362,14 +363,11 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
 }
 
 //lab5 function3 2411268
-int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
+// The child page table is private and cannot run until fork completes.
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end)
 {
     assert(start % PGSIZE == 0 && end % PGSIZE == 0);
     assert(USER_ACCESS(start, end));
-    if (share)
-    {
-        return -E_INVAL;
-    }
 
     for (uintptr_t va = start; va < end;)
     {
@@ -381,27 +379,28 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
         }
         if (*pte & PTE_V)
         {
-            struct Page *src = pte2page(*pte);
-            struct Page *dst = alloc_page();
-            if (dst == NULL)
+            struct Page *page = pte2page(*pte);
+            uint32_t perm = *pte & PTE_FLAG_MASK;
+            bool was_writable = (perm & PTE_W) != 0;
+            if (was_writable)
             {
-                return -E_NO_MEM;
+                perm = (perm & ~PTE_W) | PTE_COW;
             }
-
-            memcpy(page2kva(dst), page2kva(src), PGSIZE);
-            uint32_t perm = *pte & (PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D);
-            int ret = page_insert(to, dst, va, perm);
+            int ret = page_insert(to, page, va, perm);
             if (ret != 0)
             {
-                free_page(dst);
                 return ret;
+            }
+            if (was_writable)
+            {
+                *pte = (*pte & ~PTE_W) | PTE_COW;
+                sync_page_table(from, va, 0);
             }
         }
         va += PGSIZE;
     }
     return 0;
 }
-
 
 //lab4 请补充你在lab4中的代码
 //LAB4 function1 2411268

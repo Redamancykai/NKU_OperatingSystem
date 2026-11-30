@@ -7,29 +7,6 @@
 #include <vmm.h>
 
 //lab5 function1 2412414
-static bool
-user_buffer_mapped(struct mm_struct *mm, uintptr_t addr, size_t len, bool write)
-{
-    if (mm == NULL || mm->pgdir == NULL || len > (uintptr_t)-1 - addr ||
-        !user_mem_check(mm, addr, len, write))
-    {
-        return 0;
-    }
-
-    // The VMA can include pages that have not been mapped.
-    const pte_t required = PTE_V | PTE_U | PTE_R | (write ? PTE_W : 0);
-    const uintptr_t end = addr + len;
-    for (uintptr_t va = ROUNDDOWN(addr, PGSIZE); va < end; va += PGSIZE)
-    {
-        pte_t *pte = get_pte(mm->pgdir, va, 0);
-        if (pte == NULL || (*pte & required) != required)
-        {
-            return 0;
-        }
-    }
-    return 1;
-}
-
 static int
 sys_exit(uint64_t arg[])
 {
@@ -47,7 +24,7 @@ static int
 sys_wait(uint64_t arg[])
 {
     uintptr_t store = arg[1];
-    if (store != 0 && !user_buffer_mapped(current->mm, store, sizeof(int), 1))
+    if (store != 0 && !user_mem_mapped(current->mm, store, sizeof(int), 1))
     {
         return -E_INVAL;
     }
@@ -60,8 +37,8 @@ sys_exec(uint64_t arg[])
     const uintptr_t name = arg[0], binary = arg[2];
     const size_t len = arg[1], size = arg[3];
     struct mm_struct *mm = current->mm;
-    if (size == 0 || (len != 0 && !user_buffer_mapped(mm, name, len, 0)) ||
-        !user_buffer_mapped(mm, binary, size, 0))
+    if (size == 0 || (len != 0 && !user_mem_mapped(mm, name, len, 0)) ||
+        !user_mem_mapped(mm, binary, size, 0))
     {
         return -E_INVAL;
     }

@@ -151,6 +151,10 @@ void exception_handler(struct trapframe *tf) {
     }
 
     if (!trap_in_kernel(tf)) {
+        if (tf->cause == CAUSE_STORE_PAGE_FAULT && current != NULL &&
+            resolve_cow(current->mm, tf->tval) == 0) {
+            return; // Retry the faulting store.
+        }
         print_trapframe(tf);
         do_exit(-E_KILLED);
         return;
