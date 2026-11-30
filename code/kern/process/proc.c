@@ -435,7 +435,105 @@ free_proc:
 }
 
 
-//lab5 function4 YOUR CODE
+//lab5 function4 2411268
+int
+do_exit(int error_code)
+{
+    struct proc_struct *proc = current;
+    if (proc == idleproc || proc == initproc)
+    {
+        panic("idleproc and initproc cannot exit");
+    }
+
+    struct mm_struct *mm = proc->mm;
+    if (mm != NULL)
+    {
+        lsatp(boot_pgdir_pa);
+        flush_tlb();
+        proc->pgdir = boot_pgdir_pa;
+        proc->mm = NULL;
+        if (mm_count_dec(mm) == 0)
+        {
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+        }
+    }
+
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    proc->exit_code = error_code;
+    proc->state = PROC_ZOMBIE;
+
+    struct proc_struct *parent = proc->parent;
+    if (parent->state == PROC_SLEEPING && parent->wait_state == WT_CHILD)
+    {
+        wakeup_proc(parent);
+    }
+
+    if (proc->cptr != NULL)
+    {
+        struct proc_struct *oldest = proc->cptr;
+        bool has_zombie = 0;
+        for (struct proc_struct *child = proc->cptr; child != NULL; child = child->optr)
+        {
+            child->parent = initproc;
+            oldest = child;
+            has_zombie |= child->state == PROC_ZOMBIE;
+        }
+
+        // Move the whole sibling chain without changing the process registry.
+        oldest->optr = initproc->cptr;
+        if (initproc->cptr != NULL)
+        {
+            initproc->cptr->yptr = oldest;
+        }
+        initproc->cptr = proc->cptr;
+        proc->cptr = NULL;
+        if (has_zombie && initproc->state == PROC_SLEEPING && initproc->wait_state == WT_CHILD)
+        {
+            wakeup_proc(initproc);
+        }
+    }
+    local_intr_restore(intr_flag);
+
+    schedule();
+    panic("zombie process resumed after schedule");
+}
+
+int
+do_yield(void)
+{
+    current->need_resched = 1;
+    return 0;
+}
+
+int
+do_kill(int pid)
+{
+    int ret = -E_INVAL;
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    struct proc_struct *proc = find_proc(pid);
+    if (proc != NULL && proc != idleproc && proc != initproc)
+    {
+        if ((proc->flags & PF_EXITING) || proc->state == PROC_ZOMBIE)
+        {
+            ret = -E_KILLED;
+        }
+        else
+        {
+            proc->flags |= PF_EXITING;
+            if (proc->state == PROC_SLEEPING && (proc->wait_state & WT_INTERRUPTED))
+            {
+                wakeup_proc(proc);
+            }
+            ret = 0;
+        }
+    }
+    local_intr_restore(intr_flag);
+    return ret;
+}
 
 
 #define __KERNEL_EXECVE(name, binary, size) ({           \

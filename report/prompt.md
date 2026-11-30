@@ -60,3 +60,57 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
 - **Post-Condition · 成功**　跳过源端不存在或无效的 PTE。对每个有效源叶映射，在目标页表的相同虚拟地址建立映射，使用新物理页复制完整 `PGSIZE` 字节，保留源页的用户访问及读、写、执行权限。源 PTE 和源页引用计数保持原值，返回 `0`。
 - **Post-Condition · 失败**　数据页或页表分配失败时返回对应错误。若新数据页尚未成功映射，由本函数释放。已经建立的映射及下级页表由调用链统一回收。
 - **Requirements**　核对稀疏 VMA 或多个 VMA 共用下级页表时的回收行为。回收必须释放目标地址空间独占的空页表，并保留仍承载有效映射的页表及共享的内核映射。
+
+
+# 功能模块四：其余系统调用功能
+
+### 负责人：黄泽恺 2411268
+
+[PROMPT]
+
+**任务**　在 WSL Ubuntu-22.04 的 `/home/zekai/projects/OS_labs/code` 中完成 Lab5 功能模块四。实现当前进程退出、主动请求重新调度，以及向目标进程发送终止请求。
+
+**操作要求**　直接在 `kern/process/proc.c` 的 `lab5 function4` 标记处实现 `do_exit`、`do_yield`、`do_kill`，保留模块标记并将 `YOUR CODE` 替换为学号 `2411268`。沿用当前进程树、地址空间和调度接口。把系统调用分发、首个用户程序装载和 `do_wait` 作为联调依赖。若发现依赖缺口，记录具体接口及其对验收的影响。
+
+**输出要求**　先编译 `obj/kern/process/proc.o`。联调条件具备后执行 `make grade`，重点核对 `yield`、`exit`、`spin` 和 `forktest`。确认 `yield` 后能恢复执行，`exit` 的退出码可被 `waitpid` 正确读取且子进程只被回收一次，`spin` 中的忙循环子进程可被终止并回收，并检查 `init check memory pass.`。额外使用现有 `waitkill` 用例核对在 `waitpid` 中睡眠的进程收到终止请求后的行为。汇报实际修改、执行的命令和验证结果。
+
+[RELY]
+
+- **进程状态和关系**　`current` 指向当前进程，`idleproc` 和 `initproc` 是受保护的系统进程。`proc_struct` 中的 `state`、`exit_code`、`flags`、`wait_state`、`need_resched` 分别记录进程状态、退出码、标志、等待原因和重调度请求。`parent` 指向父进程，`cptr` 指向最年轻的子进程，`optr` 指向较年长的兄弟，`yptr` 指向较年轻的兄弟。`set_links` 和 `remove_links` 同时操作全局进程链表及 `nr_process`，移交子进程时只调整亲属关系。
+- **地址空间**　模块三通过 `proc->mm` 持有地址空间引用。`mm_count_dec` 返回递减后的引用计数。`exit_mmap` 要求 `mm_count(mm) == 0`，负责解除用户映射和回收下级页表。`put_pgdir` 释放根页表，`mm_destroy` 释放 VMA 和 `mm`。当前分支的 `proc_run` 使用 `write_csr(satp, ...)` 切换 Sv39 根页表，再调用 `flush_tlb()`。`boot_pgdir_pa` 是启动根页表的物理地址。
+- **等待和调度**　`wakeup_proc` 将进程置为 `PROC_RUNNABLE` 并清除等待状态，要求目标非 `PROC_ZOMBIE`。`WT_CHILD` 表示等待子进程并包含 `WT_INTERRUPTED` 位。`schedule` 会清除当前进程的 `need_resched`，再选择可运行进程。使用 `local_intr_save` 和 `local_intr_restore` 保护共享进程状态的更新。
+- **终止请求**　`find_proc(pid)` 按 PID 查询进程。现有 `trap` 在返回用户态前检查 `PF_EXITING`，命中时调用 `do_exit(-E_KILLED)`，并在需要时调用 `schedule`。`tools/test_lab5.c` 要求 `do_yield() == 0` 且设置 `need_resched`，并要求 `do_kill(-1) == -E_INVAL`。
+
+[GUARANTEE]
+
+```c
+/* kern/process/proc.c */
+int do_exit(int error_code);
+int do_yield(void);
+int do_kill(int pid);
+```
+
+保留现有公开声明。必要的辅助函数使用 `static`。
+
+[SPECIFICATION]
+
+### `do_exit`
+
+- **Pre-Condition**　`current` 是正在执行退出路径的进程。若 `current` 是 `idleproc` 或 `initproc`，触发内核 `panic`，阻止其进入退出流程。
+- **Post-Condition · 地址空间**　若当前进程持有用户地址空间，先切换到启动根页表并刷新 TLB，再解除当前进程对 `mm` 的引用，同时将 `current->mm` 清空并将 `current->pgdir` 设为 `boot_pgdir_pa`。仅在引用计数降到 `0` 时，依次释放用户映射及下级页表、根页表、VMA 和 `mm`。没有用户 `mm` 的内核线程仍继续执行后续退出步骤。
+- **Post-Condition · 进程状态**　将 `error_code` 原样保存到 `exit_code`，将当前进程置为 `PROC_ZOMBIE`。若父进程正在以 `WT_CHILD` 睡眠，唤醒父进程。
+- **Post-Condition · 子进程移交**　将当前进程的所有子进程移交给 `initproc`，正确更新 `parent`、`cptr`、`optr` 和 `yptr`，并保留 `initproc` 原有的子进程。若移交了僵尸子进程，而且 `initproc` 正在以 `WT_CHILD` 睡眠，唤醒 `initproc`。
+- **Requirements**　退出码、僵尸状态、子进程移交和相应唤醒在本地中断保护下完成。PCB、内核栈、PID 哈希条目和全局进程链表节点由 `do_wait` 最终回收。恢复原中断状态后调用 `schedule()`。成功退出后的进程不能继续执行，若 `schedule()` 意外返回则触发 `panic`。
+
+### `do_yield`
+
+- **Pre-Condition**　`current` 指向当前正在执行的进程。
+- **Post-Condition**　将 `current->need_resched` 设为 `1`，返回 `0`。由现有 trap 返回路径在合适时机调用调度器，当前进程仍可在后续被选中继续执行。
+
+### `do_kill`
+
+- **Pre-Condition**　`pid` 是待查询的目标进程号。
+- **Post-Condition · 首次请求**　目标存在、允许终止且尚未退出时，设置 `PF_EXITING` 并返回 `0`。若目标处于 `PROC_SLEEPING` 且 `wait_state & WT_INTERRUPTED` 为真，唤醒目标，让它在自己的执行路径中处理退出。正在运行、可运行或处于不可中断等待的目标只设置退出请求。
+- **Post-Condition · 无效目标**　PID 无效、查无目标或目标为 `idleproc`、`initproc` 时，返回 `-E_INVAL`。
+- **Post-Condition · 重复请求或已退出**　目标已设置 `PF_EXITING` 或已经处于 `PROC_ZOMBIE` 时，返回 `-E_KILLED`。
+- **Requirements**　在同一段本地中断保护下完成目标查找、状态判断、标志修改和必要的唤醒。目标进程的退出及清理由其自身的安全检查点触发。联调时确认两条路径：忙循环用户进程能通过时钟中断回到内核检查退出请求，因终止请求而被唤醒的 `do_wait` 能及时检查 `PF_EXITING` 并进入 `do_exit(-E_KILLED)`。
