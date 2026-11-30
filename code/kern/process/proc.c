@@ -900,6 +900,7 @@ user_main(void *arg)
 static int
 init_main(void *arg)
 {
+    kmalloc_trim();
     const size_t free_pages_before = nr_free_pages();
     const size_t allocated_before = kallocated();
     const int processes_before = nr_process;
@@ -917,6 +918,7 @@ init_main(void *arg)
     assert(nr_process == processes_before);
     cprintf("all user-mode processes have quit.\n");
 
+    kmalloc_trim();
     const size_t free_pages_after = nr_free_pages();
     if (free_pages_after == free_pages_before && kallocated() == allocated_before)
     {
@@ -927,6 +929,10 @@ init_main(void *arg)
         warn("init memory check: free pages before=%lu, after=%lu\n",
              free_pages_before, free_pages_after);
     }
+
+    #ifdef DEBUG_GRADE
+        readline(NULL);
+    #endif
 
     for (;;)
     {

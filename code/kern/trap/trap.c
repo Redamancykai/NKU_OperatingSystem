@@ -113,8 +113,11 @@ void interrupt_handler(struct trapframe *tf) {
         case IRQ_U_TIMER:
             cprintf("User timer interrupt\n");
             break;
-        case IRQ_S_TIMER:
+                case IRQ_S_TIMER:
             clock_set_next_event();
+            if (current != NULL && !trap_in_kernel(tf)) {
+                current->need_resched = 1;
+            }
             if (++ticks % TICK_NUM == 0) {
                 print_ticks();
             }
@@ -149,6 +152,7 @@ void exception_handler(struct trapframe *tf) {
 
     if (!trap_in_kernel(tf)) {
         print_trapframe(tf);
+        do_exit(-E_KILLED);
         return;
     }
 
