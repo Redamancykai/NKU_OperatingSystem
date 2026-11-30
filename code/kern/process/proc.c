@@ -329,12 +329,48 @@ put_pgdir(struct mm_struct *mm)
     free_page(kva2page(mm->pgdir));
 }
 
-//lab5 function3 YOUR CODE update copy_mm
-// Lab 4 baseline: only a parent without a user address space can fork.
+//lab5 function3 2411268
 static int
 copy_mm(uint32_t clone_flags, struct proc_struct *proc)
 {
-    return current->mm == NULL ? 0 : -E_INVAL;
+    struct mm_struct *old_mm = current->mm;
+    if (old_mm == NULL)
+    {
+        return 0;
+    }
+
+    struct mm_struct *mm = old_mm;
+    if (!(clone_flags & CLONE_VM))
+    {
+        mm = mm_create();
+        if (mm == NULL)
+        {
+            return -E_NO_MEM;
+        }
+
+        int ret = setup_pgdir(mm);
+        if (ret != 0)
+        {
+            mm_destroy(mm);
+            return ret;
+        }
+
+        lock_mm(old_mm);
+        ret = dup_mmap(mm, old_mm);
+        unlock_mm(old_mm);
+        if (ret != 0)
+        {
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+            return ret;
+        }
+    }
+
+    mm_count_inc(mm);
+    proc->mm = mm;
+    proc->pgdir = PADDR(mm->pgdir);
+    return 0;
 }
 
 
@@ -342,7 +378,7 @@ copy_mm(uint32_t clone_flags, struct proc_struct *proc)
 //lab5 function2 YOUR CODE
 
 
-//lab5 function3 YOUR CODE
+//lab5 function3 2411268
 // 分配线程所需的资源，准备好以后再登记和唤醒。
 int
 do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
@@ -384,11 +420,9 @@ do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
     // 哈希表用于按 PID 查找，普通进程链表用于调度。
     hash_proc(proc);
     set_links(proc);
-    // 恢复进入临界区前的中断状态。
-    local_intr_restore(intr_flag);
-
-    // 登记完成后将线程设为可运行，并把 PID 返回给创建者。
+    // Publish the runnable state only after the child's registration is complete.
     wakeup_proc(proc);
+    local_intr_restore(intr_flag);
     return pid;
 
 // 失败时按取得资源的相反顺序释放。只有栈已经分配成功时才走到这里。
