@@ -5,6 +5,7 @@
 #include <memlayout.h>
 #include <mmu.h>
 #include <pmm.h>
+#include <proc.h>
 #include <sbi.h>
 #include <dtb.h>
 #include <stdio.h>
@@ -613,58 +614,51 @@ static void check_boot_pgdir(void)
     cprintf("check_boot_pgdir() succeeded!\n");
 }
 
-// perm2str - use string 'u,r,w,-' to present the permission
-static const char *perm2str(int perm)
+//lab5 function1 2412414
+static void
+print_user_mappings(const pte_t *table, uintptr_t base, size_t span)
 {
-    static char str[4];
-    str[0] = (perm & PTE_U) ? 'u' : '-';
-    str[1] = 'r';
-    str[2] = (perm & PTE_W) ? 'w' : '-';
-    str[3] = '\0';
-    return str;
+    for (size_t i = 0; i < NPTEENTRY; i++)
+    {
+        uintptr_t start = base + i * span;
+        if (start >= USERTOP)
+        {
+            break;
+        }
+        uintptr_t end = start + span;
+        pte_t pte = table[i];
+        if (end <= USERBASE || !(pte & PTE_V))
+        {
+            continue;
+        }
+
+        pte_t perm = pte & (PTE_R | PTE_W | PTE_X);
+        if (perm == 0)
+        {
+            if (span > PGSIZE)
+            {
+                print_user_mappings(KADDR(PDE_ADDR(pte)), start, span / NPTEENTRY);
+            }
+        }
+        else if ((pte & PTE_U) && (!(perm & PTE_W) || (perm & PTE_R)))
+        {
+            cprintf("  [0x%016lx, 0x%016lx) %c%c%c\n",
+                    start < USERBASE ? (uintptr_t)USERBASE : start,
+                    end > USERTOP ? (uintptr_t)USERTOP : end,
+                    perm & PTE_R ? 'r' : '-',
+                    perm & PTE_W ? 'w' : '-',
+                    perm & PTE_X ? 'x' : '-');
+        }
+    }
 }
 
-// get_pgtable_items - In [left, right] range of PDT or PT, find a continuous
-// linear addr space
-//                  - (left_store*X_SIZE~right_store*X_SIZE) for PDT or PT
-//                  - X_SIZE=PTSIZE=4M, if PDT; X_SIZE=PGSIZE=4K, if PT
-// paramemters:
-//  left:        no use ???
-//  right:       the high side of table's range
-//  start:       the low side of table's range
-//  table:       the beginning addr of table
-//  left_store:  the pointer of the high side of table's next range
-//  right_store: the pointer of the low side of table's next range
-//  return value: 0 - not a invalid item range, perm - a valid item range with
-//  perm permission
-static int get_pgtable_items(size_t left, size_t right, size_t start,
-                             uintptr_t *table, size_t *left_store,
-                             size_t *right_store)
+void
+print_pgdir(void)
 {
-    if (start >= right)
+    if (current == NULL || current->mm == NULL || current->mm->pgdir == NULL)
     {
-        return 0;
+        return;
     }
-    while (start < right && !(table[start] & PTE_V))
-    {
-        start++;
-    }
-    if (start < right)
-    {
-        if (left_store != NULL)
-        {
-            *left_store = start;
-        }
-        int perm = (table[start++] & PTE_USER);
-        while (start < right && (table[start] & PTE_USER) == perm)
-        {
-            start++;
-        }
-        if (right_store != NULL)
-        {
-            *right_store = start;
-        }
-        return perm;
-    }
-    return 0;
+
+    print_user_mappings(current->mm->pgdir, 0, PDSIZE);
 }

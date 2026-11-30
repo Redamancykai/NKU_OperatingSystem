@@ -139,8 +139,14 @@ void interrupt_handler(struct trapframe *tf) {
     }
 }
 
-//lab5 function1 YOUR CODE update exception_handler
+//lab5 function1 2412414 update exception_handler
 void exception_handler(struct trapframe *tf) {
+    if (tf->cause == CAUSE_USER_ECALL) {
+        tf->epc += 4;
+        syscall();
+        return;
+    }
+
     if (!trap_in_kernel(tf)) {
         print_trapframe(tf);
         return;
