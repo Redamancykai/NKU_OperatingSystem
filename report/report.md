@@ -443,6 +443,78 @@ static int sys_exec(uint64_t arg[]);
 
 `make build-cowtest` 构建专测镜像后，GDB 脚本通过了编号 0 至 12 的全部检查点，QEMU 随后输出 `cowtest pass.` 和 `init check memory pass.`。单独运行 `forktree` 时，GDB 记录到 31 个不同的用户进程以状态 0 退出。`waitkill` 输出 `kill parent ok.` 和 `kill child1 ok.`。最后用与基线相同的命令重跑原版 13 个用例，结果为 `Total Score: 130/130`。
 
+### 分支任务：gdb 调试系统调⽤以及返回
+
+**负责人：** 2411268-黄泽恺
+
+#### 调试目的
+
+跟踪 `exit` 用户程序通过 `cprintf` 发起的一次 `SYS_putc('I')`。在用户态执行 `ecall` 前记录系统调用号、字符参数和栈指针，再用宿主机 GDB 观察 QEMU 如何模拟陷入与返回，用 RISC-V GDB 验证 ucore 的切栈、系统调用分发和用户态续执行。我们的主要目的是观察到系统调用的完整流程。
+
+#### 调试过程
+
+##### 1. 启动 QEMU，连接两个 GDB
+
+在虚拟机中打开三个终端，分别运行 QEMU，宿主机 GDB 和 RISC-V GDB，这一步和 Lab2 的观察页表地址翻译一致。
+
+本次实验需要在 RISC-V GDB，也就是终端③输入 `add-symbol-file obj/__user_exit.out` 并确认，使 GDB 能解析 `user/libs/syscall.c` 中的断点。
+
+![三终端启动 QEMU、附加宿主机 GDB 与加载用户态符号](images/lab5-gdb-01-three-terminals.png)
+
+*图 1　左侧为 QEMU 控制台，中间为宿主机 GDB，右侧为 RISC-V GDB。*
+
+##### 2. 停在用户态 `ecall` 前
+
+在终端③用 `b user/libs/syscall.c:18` 设置断点，执行 `continue` 后停在内联汇编附近。用 `x/12i $pc` 查看汇编，再用 `si` 逐步走到 `0x800102` 的 `ecall` 前。此时 `a0=0x1e`，对应调用号 30，即 `SYS_putc`。第一个参数 `a1=0x49` 对应字符 `I`，用户栈指针为 `0x7ffffe40`。
+
+![用户态 ecall 前的指令与寄存器](images/lab5-gdb-02-user-ecall.png)
+
+*图 2　用户态系统调用封装装载参数后，停在 `0x800102` 的 `ecall`。*
+
+##### 3. 观察 QEMU 异常和 ucore 处理调用
+
+在终端②按 `Ctrl+C` 暂停 QEMU 进程，设置 `b helper_raise_exception if exception == 8`，再输入 `continue`。回到终端③执行一次 `si`，终端②在 QEMU 的 vCPU 线程命中断点。宿主机 GDB 显示 `exception=8`、`env->pc=0x800102`、`env->priv=0`，以及 `env->gpr[10]=0x1e`、`env->gpr[11]=0x49`。其中 `8` 是 RISC-V 的 U 态环境调用异常编号，`30` 则是 ucore 的系统调用号。
+
+再用 `tb riscv_cpu_do_interrupt thread 3` 跟踪同一 vCPU 线程。结合本地 QEMU 的 `target/riscv/cpu_helper.c`，同步异常按 `medeleg` 判断委托。委托到 S 态时，QEMU 把当前 PC 保存到 `sepc`，将异常编号写入 `scause`，再把 PC 设到 `stvec` 的基址并切到 S 态。图 1 中 OpenSBI 打印的 `MEDELEG` 值为 `0xf0b509`，其第 8 位为 1。
+
+![宿主机 GDB 捕获用户态环境调用异常](images/lab5-gdb-03-qemu-ecall.png)
+
+*图 3　QEMU 异常 helper 中的 PC、特权级和参数，以及随后设置的异常交付断点。*
+
+恢复终端②运行后，终端③结束此前的单步，停在 `0xffffffffc0200d98 <__alltraps>`。执行入口的 `csrrw sp,sscratch,sp` 前，`sp=0x7ffffe40`，`sscratch=0xffffffffc04af000`。执行后两者互换，ucore 开始使用内核栈保存 trapframe。
+
+接着用 `tb kern/syscall/syscall.c:syscall` 停在内核分发函数，读到 `current->tf->epc=0x800106`、`gpr.a0=0x1e` 和 `gpr.a1=0x49`。这是因为 `exception_handler()` 在识别 `CAUSE_USER_ECALL` 后，先将 trapframe 的 `epc` 加 4 再调用 `syscall()`。内核根据保存的 `a0` 选择 `sys_putc()`，取 `a1` 中的字符传给 `cputchar()`，并把处理函数返回的 0 写回 trapframe 的 `a0`。
+
+![内核异常入口的换栈与系统调用分发参数](images/lab5-gdb-04-kernel-trap-syscall.png)
+
+*图 4　单步前后 `sp` 与 `sscratch` 互换。*
+
+##### 4. 观察 `sret` 返回用户态
+
+在终端③用 `disassemble __trapret, forkrets` 找到 `sret`，再用 `hb *0xffffffffc0200e68` 设置硬件断点。命中时，`RESTORE_ALL` 已经恢复寄存器。现场读到 `sepc=0x800106`、`sstatus.SPP=0`、`a0=0` 和 `sp=0x7ffffe40`。其中 `sepc` 对应这次 `ecall` 的下一条指令，`SPP=0` 表示将返回 U 态。
+
+![执行 sret 前的返回地址、SPP 与寄存器](images/lab5-gdb-05-before-sret.png)
+
+*图 5　客体停在 `__trapret` 中的 `sret` 前，用户栈和返回值已恢复。*
+
+在终端②用 `tb helper_sret` 设置临时断点并继续运行，再在终端③执行一次 `si`。终端②命中时，`env->priv=1`，`env->sepc=0x800106`。继续跟到 `riscv_cpu_set_mode()`，看到参数 `newpriv=0`。执行 `finish` 回到 `helper_sret()` 后，`env->priv` 变为 0。本地 `target/riscv/op_helper.c` 显示，`helper_sret()` 从 `sepc` 取返回地址，从 `SPP` 取目标特权级，并用 `SPIE` 恢复 `SIE`，随后切换特权级并返回目标 PC。
+
+![宿主机 GDB 验证 helper_sret 将特权级从 S 态切到 U 态](images/lab5-gdb-06-qemu-sret.png)
+
+*图 6　`helper_sret()` 入口的 `priv=1`。`riscv_cpu_set_mode()` 返回后，`priv=0`。*
+
+在终端②继续运行后，终端③停在用户库的 `0x800106`，当前指令为 `sd a0,28(sp)`。此时 `a0=0`，`sp=0x7ffffe40`，与 `sret` 前恢复的值一致。这条 `sd` 随后会把返回值存到用户栈。由客体 PC、栈指针及图 6 的特权级变化，可以确认同一次调用完成了 U 态进入 S 态、内核处理和返回 U 态的全过程。
+
+![sret 后用户库继续执行并保留系统调用返回值](images/lab5-gdb-07-user-return.png)
+
+*图 7　终端③恢复到 `ecall` 后的第一条用户态指令，返回值为 0。*
+
+#### TCG 指令翻译及其与 Lab2 的联系
+
+QEMU 的 TCG 将客体指令译成中间操作，再生成宿主机可执行代码，并以翻译块为单位执行。本地 `target/riscv/insn_trans/trans_privileged.c.inc` 中，`trans_ecall()` 调用 `generate_exception()`。后者生成同步客体 PC 和调用异常 helper 的操作，结束当前翻译块。生成的代码运行时，`helper_raise_exception()` 设置异常编号并退出到 CPU 执行循环，随后由 `riscv_cpu_do_interrupt()` 更新模拟的 CSR 和特权级。`trans_sret()` 则生成对 `helper_sret()` 的调用，将 helper 返回的地址用作新的客体 PC，并退出当前翻译块。图 3 和图 6 的 GDB 断点观测的是这些生成的代码执行时进入的 C helper。
+
+Lab2 的访存调试也经过 TCG。客体访存指令先译为宿主机侧的执行代码，运行到访存操作时再查询 QEMU 的软件 TLB，未命中时根据客体页表完成虚拟地址到物理地址的转换。两次实验都可以在客体 GDB 定位触发操作的指令，再切到宿主机 GDB 观察 QEMU 对应的实现。Lab2 关注访存时的地址转换，本次关注同步异常与特权级切换。
+
 ---
 
 ## 五、测试与验证
