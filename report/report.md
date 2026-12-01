@@ -14,9 +14,9 @@
 
 | 成员 | 负责的练习/模块 |
 |------|----------------|
-| 2411268-黄泽恺 |  |
-| 2412414-黄子恒 |  |
-| 2412677-郑奕杰 |  |
+| 2411268-黄泽恺 | 功能模块三、功能模块四、分⽀任务：gdb 调试系统调⽤以及返回 |
+| 2412414-黄子恒 | 功能模块一、功能模块二 |
+| 2412677-郑奕杰 | 扩展练习 Challenge |
 
 实验报告分工
 
@@ -71,7 +71,7 @@ WSL: Ubuntu-22.04。
 
 ### 功能模块一：用户态系统调用
 
-**负责人** 黄子恒（2412414）
+**负责人：** 2412414-黄子恒
 
 #### 模块功能描述
 
@@ -91,7 +91,7 @@ WSL: Ubuntu-22.04。
 
 ### 功能模块二：创建并加载第一个用户进程
 
-**负责人** 黄子恒（2412414）
+**负责人：** 2412414-黄子恒
 
 #### 模块功能描述
 
@@ -123,6 +123,189 @@ init check memory pass.
 随后用 `pgdir` 核对代码页是 `r-x`、栈页是 `rw-`，用 `testbss` 确认全局数组的初值为零。`exit` 和 `badarg` 也通过了，后者在非法等待参数被拒绝后，仍能取回子进程的退出码 `0xbeaf`。我还在临时副本里从用户态直接发起 `exec`，观察到无效长度被拒绝后原程序继续运行，换成合法 ELF 后同一个 PID 跑起了 `hello`。另一次故障注入让分配第二页用户栈失败，内核返回内存不足，退出后内存自检仍通过。
 
 `forktest` 比较容易让人误以为有进程没收干净。实际日志已经打出 `forktest pass.`，32 个子进程全部回收，但空闲物理页从 31584 变成了 31581。我在临时副本给 SLOB 新增页加了计数，差的三页都留在分配器里供后续复用。当前按照严格的空闲页基线检查，这一项仍会扣分。原版 `waitkill` 也会卡在忙循环子进程上。我只在测试副本给这个循环加了 `yield()`，随后看到了等待中的父进程被唤醒并退出，`initproc` 收完了重新挂过来的子进程。原版的时钟调度问题还有待联调。
+
+### 功能模块三：复制用户进程功能
+
+**负责人：** 2411268-黄泽恺
+
+#### 模块功能描述
+
+**需要实现/修改的函数：**
+
+```c
+int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf) (kern/process/proc.c)  
+static int copy_mm(uint32_t clone_flags, struct proc_struct *proc) (kern/process/proc.c)  
+int dup_mmap(struct mm_struct *to, struct mm_struct *from) (kern/mm/vmm.c)  
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share) (kern/mm/pmm.c)
+```
+
+**功能说明：**
+
+普通 `fork()` 通过 `sys_fork()` 把父进程的用户栈指针和 `trapframe` 交给 `do_fork()`。子进程先获得独立的 PCB 和内核栈，随后复制地址空间与执行现场。`copy_thread()` 把子进程现场中的 `a0` 设为 0，父进程则从系统调用得到子进程的 PID。PID 分配、哈希表登记、父子关系更新和子进程唤醒都在本地关中断的临界区内完成，因此调度器看到的是一个已经准备好的子进程。
+
+`copy_mm()` 根据父进程的地址空间和 `CLONE_VM` 标志选择处理方式。父进程没有用户地址空间时，子进程沿用启动页表。设置 `CLONE_VM` 时，子进程共享父进程的 `mm` 并增加一次引用计数。普通 `fork()` 为子进程建立独立的 `mm` 和根页表，在源 `mm` 的锁保护下调用 `dup_mmap()`。后者逐个复制 VMA 的区间和权限，`copy_range()` 再将每个已映射用户页的完整内容复制到新的物理页，并在相同虚拟地址建立具有相同访问权限的映射。源地址空间中的空洞保持未映射，父子进程后续写入各自的物理页。
+
+#### 最终提示词
+
+以下是经过迭代优化后，最终成功实现该功能的提示词：
+
+````markdown
+[PROMPT]
+
+**任务**　在 WSL Ubuntu-22.04 的 `/home/zekai/projects/OS_labs/code` 中完成 Lab5 功能模块三。普通用户 `fork()` 创建拥有独立用户地址空间的子进程，父进程获得子进程 PID，子进程从同一次 `fork()` 返回 `0`。同时支持内核线程创建和 `CLONE_VM` 地址空间共享。
+
+**操作要求**　直接修改项目中的实际文件。沿用 `kern/process/proc.c` 中已有的 Lab4 创建流程，在 `lab5 function3` 对应位置更新 `do_fork`、`copy_mm`，在 `kern/mm/vmm.c` 实现 `dup_mmap`，在 `kern/mm/pmm.c` 实现 `copy_range`。保留实验标记和已有接口。若现有页表回收逻辑无法满足本模块的失败回收规格，只做必要的局部修正。本次实现范围限于普通页复制、地址空间共享和相关资源回收。
+
+**输出要求**　在 WSL 源码目录中验证三个改动文件的编译。系统调用、首个用户程序装载和退出回收链路齐备后，执行现有 `make grade`，重点核对 `forktest` 能创建和回收 32 个子进程、父子返回值正确，以及出现 `forktest pass.` 和 `init check memory pass.`。另外核对父子进程在同一用户虚拟地址读取相同的初值，各自写入后互不影响。汇报实际修改、执行的命令和结果。若联调受其他模块缺口阻塞，记录具体缺失的接口和已完成的验证。
+
+[RELY]
+
+- **进程和上下文**　`proc_struct` 的 `parent`、`cptr`、`optr`、`yptr` 维护进程树，`list_link` 和 `hash_link` 用于登记。复用 `alloc_proc`、`setup_kstack`、`put_kstack`、`copy_thread`、`get_pid`、`hash_proc`、`set_links` 和 `wakeup_proc`。`set_links` 已负责增加 `nr_process`。`copy_thread` 在子进程内核栈上复制 `trapframe`，设置 `gpr.a0 = 0` 并准备首次调度入口。`kernel_thread` 以 `stack == 0` 调用 `do_fork`，此时使用子进程内核栈。
+- **地址空间与 VMA**　`mm_struct.pgdir` 是根页表的内核虚拟地址，`proc_struct.pgdir` 是供 `proc_run` 写入 `satp` 的物理基址，通过 `PADDR(mm->pgdir)` 获取。`alloc_proc` 已将后者默认设为 `boot_pgdir_pa`。复用 `mm_create`、`setup_pgdir`、`lock_mm`、`unlock_mm`、`mm_count_inc`、`exit_mmap`、`put_pgdir` 和 `mm_destroy`。`vma_create` 创建区间描述，`insert_vma_struct` 负责排序、设置 `vm_mm` 并更新 `map_count`。
+- **页表与错误码**　使用 `USER_ACCESS`、`PGSIZE`、`PTE_V` 和现有 PTE 权限位。`get_pte(from, va, 0)` 查询源映射时不会分配页表。通过 `pte2page`、`page2kva`、`alloc_page`、`memcpy` 和 `page_insert` 复制页面并建立映射。`page_insert` 负责处理映射引用计数和 TLB 同步。进程数达到 `MAX_PROCESS` 时使用 `-E_NO_FREE_PROC`，资源不足时使用 `-E_NO_MEM`。
+
+[GUARANTEE]
+
+```c
+/* kern/process/proc.c */
+int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf);
+static int copy_mm(uint32_t clone_flags, struct proc_struct *proc);
+
+/* kern/mm/vmm.c */
+int dup_mmap(struct mm_struct *to, struct mm_struct *from);
+
+/* kern/mm/pmm.c */
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share);
+```
+
+必要的辅助函数使用 `static`，并留在所属源文件内。
+
+[SPECIFICATION]
+
+### `do_fork`
+
+- **Pre-Condition**　`current` 是调用者，`tf` 是有效的执行现场。用户 `fork` 路径传入用户栈指针及已由系统调用入口推进 `epc` 的现场。
+- **Post-Condition · 成功**　子进程拥有独立的 PCB、内核栈和 `trapframe`，地址空间按 `clone_flags` 建立。子进程取得唯一 PID，加入进程哈希表、全局进程链表和父子关系链。登记完成后才将其置为可运行。函数向父进程返回子 PID，子进程首次恢复执行时从 `fork()` 返回 `0`。
+- **Post-Condition · 失败**　进程数达上限时返回 `-E_NO_FREE_PROC`。分配或复制失败时传播相应错误，并回收已取得的资源。进程树、哈希表和进程计数中不得留下创建失败的子进程。
+- **Requirements**　PID 分配和进程登记在同一段本地中断保护的临界区内完成，退出临界区时恢复原中断状态。
+
+### `copy_mm`
+
+- **Pre-Condition**　`proc` 是尚未登记的子进程，`current` 是父进程。
+- **Post-Condition · 父进程无用户地址空间**　返回 `0`，子进程保持 `mm == NULL`，沿用启动页表。
+- **Post-Condition · 设置 `CLONE_VM`**　子进程复用父进程的 `mm` 和根页表，`mm` 引用计数增加一次，返回 `0`。
+- **Post-Condition · 普通 `fork`**　为子进程创建独立的 `mm` 和根页表，保留内核映射。在源 `mm` 的锁保护下复制用户映像。成功后建立子进程持有的第一个引用，设置 `proc->mm` 和 `proc->pgdir`，返回 `0`。
+- **Post-Condition · 失败**　释放本次创建的用户页、下级页表、根页表和 VMA 元数据，返回错误。源 `mm` 的锁在各返回路径上配对释放，父进程的映射及其引用计数保持正确。
+
+### `dup_mmap`
+
+- **Pre-Condition**　调用方已持有源 `mm` 的锁。源 VMA 有序且不重叠，目标是新建且未发布的地址空间，两者均已有根页表。
+- **Post-Condition · 成功**　每个源 VMA 都有一个独立的目标 VMA，保留 `[vm_start, vm_end)` 和 `vm_flags`，并以 `share == false` 复制该区间的已映射页面。目标 VMA 的顺序、归属与 `map_count` 正确，返回 `0`。
+- **Post-Condition · 失败**　传播分配或页复制错误。任何已建立的目标映射都必须落在已登记的目标 VMA 中，使 `copy_mm` 能回收部分完成的地址空间。
+
+### `copy_range`
+
+- **Pre-Condition**　`[start, end)` 是页对齐的合法用户虚拟地址区间，源和目标是不同的根页表，目标区间尚无用户叶映射。本模块调用该接口时传入 `share == false`。
+- **Post-Condition · 成功**　跳过源端不存在或无效的 PTE。对每个有效源叶映射，在目标页表的相同虚拟地址建立映射，使用新物理页复制完整 `PGSIZE` 字节，保留源页的用户访问及读、写、执行权限。源 PTE 和源页引用计数保持原值，返回 `0`。
+- **Post-Condition · 失败**　数据页或页表分配失败时返回对应错误。若新数据页尚未成功映射，由本函数释放。已经建立的映射及下级页表由调用链统一回收。
+- **Requirements**　核对稀疏 VMA 或多个 VMA 共用下级页表时的回收行为。回收必须释放目标地址空间独占的空页表，并保留仍承载有效映射的页表及共享的内核映射。
+````
+
+#### 实现迭代过程
+
+##### 第一次迭代：接通复制链路并验证失败回收
+
+我先沿用 Lab 4 的进程创建流程，把四个函数按进程、VMA 和页映射的层次接起来。实现时，先把新 VMA 登记到子进程的 `mm`，再复制页内容。这样即使只复制了一部分，`copy_mm()` 也能按已登记的区间回收。复核时发现，旧的 `exit_range()` 只根据本次扫描到的目录项判断是否能释放上级目录。多个 VMA 共用该目录或地址区间有空洞时，这个判断可能遗漏其他有效项。我改为在释放空的叶页表后检查整个目录，只回收确实为空的目录。
+
+##### 第二次迭代：联调检查
+
+用户态链路接通后，`forktest` 能创建并回收 32 个子进程，已经打印 `forktest pass.`，但同一次运行的物理空闲页比基线少 3 页。我在临时副本给 SLOB 增加统计，确认这 3 页都已经完全空闲，只是仍留在小块分配器的空闲链表里。联调时加入 `kmalloc_trim()`，在 `init_main()` 的两次统计前把完全空闲的整页归还物理页分配器，并保留空闲块两端不足一页的片段。重新运行 `make grade` 后，`forktest` 的进程检查和内存检查都通过。
+
+
+### 功能模块四：其余系统调用功能
+
+**负责人：** 2411268-黄泽恺
+
+#### 模块功能描述
+
+**需要实现/修改的函数：**
+
+```c
+int do_exit(int error_code) (kern/process/proc.c)  
+int do_yield(void) (kern/process/proc.c)  
+int do_kill(int pid) (kern/process/proc.c)
+```
+
+**功能说明：**
+
+`do_exit()` 先切回启动页表并刷新 TLB，再解除当前进程对用户地址空间的引用。独占的地址空间在引用计数归零时释放，共享的地址空间由剩余持有者继续使用。接着保存退出码、把当前进程置为僵尸态，并唤醒正在等待子进程的父进程。如果当前进程还有子进程，就把整条子进程链交给 `initproc`，移交的子进程中有僵尸时也唤醒正在等待的 `initproc`。退出进程随后交出 CPU，由父进程在 `do_wait()` 中读取退出码并释放其内核栈和 PCB。
+
+`do_yield()` 设置当前进程的 `need_resched`，由 trap 返回路径调用调度器。`do_kill()` 在同一段关中断的临界区中查找目标并设置 `PF_EXITING`。目标正在进行可中断等待时立即唤醒，它会在 `do_wait()` 循环或返回用户态前检查标志，按 `-E_KILLED` 退出。无效 PID 和受保护的系统进程返回 `-E_INVAL`，重复请求和已经退出的目标返回 `-E_KILLED`。
+
+#### 最终提示词
+
+以下是经过迭代优化后，最终成功实现该功能的提示词：
+
+````markdown
+[PROMPT]
+
+**任务**　在 WSL Ubuntu-22.04 的 `/home/zekai/projects/OS_labs/code` 中完成 Lab5 功能模块四。实现当前进程退出、主动请求重新调度，以及向目标进程发送终止请求。
+
+**操作要求**　直接在 `kern/process/proc.c` 的 `lab5 function4` 标记处实现 `do_exit`、`do_yield`、`do_kill`，保留模块标记并将 `YOUR CODE` 替换为学号 `2411268`。沿用当前进程树、地址空间和调度接口。把系统调用分发、首个用户程序装载和 `do_wait` 作为联调依赖。若发现依赖缺口，记录具体接口及其对验收的影响。
+
+**输出要求**　先编译 `obj/kern/process/proc.o`。联调条件具备后执行 `make grade`，重点核对 `yield`、`exit`、`spin` 和 `forktest`。确认 `yield` 后能恢复执行，`exit` 的退出码可被 `waitpid` 正确读取且子进程只被回收一次，`spin` 中的忙循环子进程可被终止并回收，并检查 `init check memory pass.`。额外使用现有 `waitkill` 用例核对在 `waitpid` 中睡眠的进程收到终止请求后的行为。汇报实际修改、执行的命令和验证结果。
+
+[RELY]
+
+- **进程状态和关系**　`current` 指向当前进程，`idleproc` 和 `initproc` 是受保护的系统进程。`proc_struct` 中的 `state`、`exit_code`、`flags`、`wait_state`、`need_resched` 分别记录进程状态、退出码、标志、等待原因和重调度请求。`parent` 指向父进程，`cptr` 指向最年轻的子进程，`optr` 指向较年长的兄弟，`yptr` 指向较年轻的兄弟。`set_links` 和 `remove_links` 同时操作全局进程链表及 `nr_process`，移交子进程时只调整亲属关系。
+- **地址空间**　模块三通过 `proc->mm` 持有地址空间引用。`mm_count_dec` 返回递减后的引用计数。`exit_mmap` 要求 `mm_count(mm) == 0`，负责解除用户映射和回收下级页表。`put_pgdir` 释放根页表，`mm_destroy` 释放 VMA 和 `mm`。当前分支的 `proc_run` 使用 `write_csr(satp, ...)` 切换 Sv39 根页表，再调用 `flush_tlb()`。`boot_pgdir_pa` 是启动根页表的物理地址。
+- **等待和调度**　`wakeup_proc` 将进程置为 `PROC_RUNNABLE` 并清除等待状态，要求目标非 `PROC_ZOMBIE`。`WT_CHILD` 表示等待子进程并包含 `WT_INTERRUPTED` 位。`schedule` 会清除当前进程的 `need_resched`，再选择可运行进程。使用 `local_intr_save` 和 `local_intr_restore` 保护共享进程状态的更新。
+- **终止请求**　`find_proc(pid)` 按 PID 查询进程。现有 `trap` 在返回用户态前检查 `PF_EXITING`，命中时调用 `do_exit(-E_KILLED)`，并在需要时调用 `schedule`。`tools/test_lab5.c` 要求 `do_yield() == 0` 且设置 `need_resched`，并要求 `do_kill(-1) == -E_INVAL`。
+
+[GUARANTEE]
+
+```c
+/* kern/process/proc.c */
+int do_exit(int error_code);
+int do_yield(void);
+int do_kill(int pid);
+```
+
+保留现有公开声明。必要的辅助函数使用 `static`。
+
+[SPECIFICATION]
+
+### `do_exit`
+
+- **Pre-Condition**　`current` 是正在执行退出路径的进程。若 `current` 是 `idleproc` 或 `initproc`，触发内核 `panic`，阻止其进入退出流程。
+- **Post-Condition · 地址空间**　若当前进程持有用户地址空间，先切换到启动根页表并刷新 TLB，再解除当前进程对 `mm` 的引用，同时将 `current->mm` 清空并将 `current->pgdir` 设为 `boot_pgdir_pa`。仅在引用计数降到 `0` 时，依次释放用户映射及下级页表、根页表、VMA 和 `mm`。没有用户 `mm` 的内核线程仍继续执行后续退出步骤。
+- **Post-Condition · 进程状态**　将 `error_code` 原样保存到 `exit_code`，将当前进程置为 `PROC_ZOMBIE`。若父进程正在以 `WT_CHILD` 睡眠，唤醒父进程。
+- **Post-Condition · 子进程移交**　将当前进程的所有子进程移交给 `initproc`，正确更新 `parent`、`cptr`、`optr` 和 `yptr`，并保留 `initproc` 原有的子进程。若移交了僵尸子进程，而且 `initproc` 正在以 `WT_CHILD` 睡眠，唤醒 `initproc`。
+- **Requirements**　退出码、僵尸状态、子进程移交和相应唤醒在本地中断保护下完成。PCB、内核栈、PID 哈希条目和全局进程链表节点由 `do_wait` 最终回收。恢复原中断状态后调用 `schedule()`。成功退出后的进程不能继续执行，若 `schedule()` 意外返回则触发 `panic`。
+
+### `do_yield`
+
+- **Pre-Condition**　`current` 指向当前正在执行的进程。
+- **Post-Condition**　将 `current->need_resched` 设为 `1`，返回 `0`。由现有 trap 返回路径在合适时机调用调度器，当前进程仍可在后续被选中继续执行。
+
+### `do_kill`
+
+- **Pre-Condition**　`pid` 是待查询的目标进程号。
+- **Post-Condition · 首次请求**　目标存在、允许终止且尚未退出时，设置 `PF_EXITING` 并返回 `0`。若目标处于 `PROC_SLEEPING` 且 `wait_state & WT_INTERRUPTED` 为真，唤醒目标，让它在自己的执行路径中处理退出。正在运行、可运行或处于不可中断等待的目标只设置退出请求。
+- **Post-Condition · 无效目标**　PID 无效、查无目标或目标为 `idleproc`、`initproc` 时，返回 `-E_INVAL`。
+- **Post-Condition · 重复请求或已退出**　目标已设置 `PF_EXITING` 或已经处于 `PROC_ZOMBIE` 时，返回 `-E_KILLED`。
+- **Requirements**　在同一段本地中断保护下完成目标查找、状态判断、标志修改和必要的唤醒。目标进程的退出及清理由其自身的安全检查点触发。联调时确认两条路径：忙循环用户进程能通过时钟中断回到内核检查退出请求，因终止请求而被唤醒的 `do_wait` 能及时检查 `PF_EXITING` 并进入 `do_exit(-E_KILLED)`。
+````
+
+#### 实现迭代过程
+
+##### 第一次迭代：实现退出、让出与终止请求
+
+我先把退出进程能自行释放的地址空间资源，与父进程必须通过 `do_wait()` 回收的 PCB 和内核栈分开处理。移交子进程时只更新父子和兄弟指针，保留进程在全局链表和 PID 哈希表中的登记。三个函数所在的 `proc.o` 编译通过后，我在临时 QEMU 内核中直接运行了调度和进程退出路径，验证了让出 CPU 后能恢复执行、退出码能保留、可中断等待能被唤醒、孤儿进程能移交，以及独占和共享地址空间的释放时机。
+
+##### 第二次迭代：修复联调的调度问题
+
+接入用户态系统调用后，`exit` 能走完父子等待流程，但 `spin` 的子进程进入忙循环后，父进程一直得不到 CPU。排查发现时钟中断只安排下一次时钟事件和更新计数。我在从用户态进入的时钟中断中设置 `need_resched`，让 trap 返回路径能够抢占忙循环进程。此外，将无法处理的用户态同步异常收束到退出流程，避免反复返回同一条故障指令。评分脚本还需要命中 `readline` 才会进入下一项，我在 `DEBUG_GRADE` 下让 `init_main()` 完成内存检查后到达这个断点。修正后，`yield`、`exit`、`spin` 和 `forktest` 都通过了原版评分脚本，完整 `make grade` 得分为 `130/130`。
 
 ### Challenge：扩展练习
 
@@ -259,6 +442,8 @@ static int sys_exec(uint64_t arg[]);
 ##### 3. 最终运行结果
 
 `make build-cowtest` 构建专测镜像后，GDB 脚本通过了编号 0 至 12 的全部检查点，QEMU 随后输出 `cowtest pass.` 和 `init check memory pass.`。单独运行 `forktree` 时，GDB 记录到 31 个不同的用户进程以状态 0 退出。`waitkill` 输出 `kill parent ok.` 和 `kill child1 ok.`。最后用与基线相同的命令重跑原版 13 个用例，结果为 `Total Score: 130/130`。
+
+---
 
 ## 五、测试与验证
 
