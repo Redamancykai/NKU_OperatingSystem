@@ -2,7 +2,8 @@
 #include <unistd.h>
 #include <syscall.h>
 
-static inline int
+// Keep one named ecall site for the Lab 5 GDB exercise.
+static __attribute__((noipa)) int
 syscall(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t arg3,
         uint64_t arg4, uint64_t arg5) {
     register uint64_t a0 asm("a0") = num;
