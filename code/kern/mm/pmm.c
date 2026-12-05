@@ -371,8 +371,8 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end)
 
     for (uintptr_t va = start; va < end;)
     {
-        pte_t *pte = get_pte(from, va, 0);
-        if (pte == NULL)
+        pte_t *pte = get_pte(from, va, 0); // 查询当前虚拟地址 va 在父页表里的 PTE
+        if (pte == NULL) // 缺少叶级页表的可以跳过
         {
             va = ROUNDDOWN(va, PTSIZE) + PTSIZE;
             continue;
@@ -381,17 +381,17 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end)
         {
             struct Page *page = pte2page(*pte);
             uint32_t perm = *pte & PTE_FLAG_MASK;
-            bool was_writable = (perm & PTE_W) != 0;
-            if (was_writable)
+            bool was_writable = (perm & PTE_W) != 0; // 找到父进程映射的物理页，取得 PTE 标志
+            if (was_writable) // 对原本可写的页，清除子映射的硬件写权限并设置 COW 标记
             {
                 perm = (perm & ~PTE_W) | PTE_COW;
             }
-            int ret = page_insert(to, page, va, perm);
+            int ret = page_insert(to, page, va, perm); // 在子页表中用同一个虚拟地址映射同一个物理页
             if (ret != 0)
             {
                 return ret;
             }
-            if (was_writable)
+            if (was_writable) // 子映射成功后，若父页原本可写，也将父 PTE 改为只读加 COW，并使对应的旧 TLB 转换失效
             {
                 *pte = (*pte & ~PTE_W) | PTE_COW;
                 sync_page_table(from, va, 0);

@@ -144,9 +144,10 @@ void interrupt_handler(struct trapframe *tf) {
 
 //lab5 function1 2412414 update exception_handler
 void exception_handler(struct trapframe *tf) {
+    // 判断异常是否是 U 态的 ecall 触发
     if (tf->cause == CAUSE_USER_ECALL) {
-        tf->epc += 4;
-        syscall();
+        tf->epc += 4; // 返回地址移到下一条指令，避免返回后重复执行同一条 ecall
+        syscall(); // 进入内核分发器
         return;
     }
 

@@ -88,8 +88,7 @@ void switch_to(struct context *from, struct context *to);
 //lab5 function2 2412414 update alloc_proc
 //LAB4 function2 2412414
 // 申请并初始化一个 PCB，交给后续创建流程。
-static struct proc_struct *
-alloc_proc(void)
+static struct proc_struct * alloc_proc(void)
 {
     // 申请一个 PCB。内存不足时，把失败交给调用方处理。
     struct proc_struct *proc = kmalloc(sizeof(*proc));
@@ -270,8 +269,7 @@ find_proc(int pid)
 
 //lab5 function2 2412414 update kernel_thread
 // 把要执行的函数和参数打包起来，再交给 do_fork 创建线程。
-int
-kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags)
+int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags)
 {
     // 先准备一份空的临时中断帧。
     struct trapframe tf = {0};
@@ -331,31 +329,32 @@ put_pgdir(struct mm_struct *mm)
 }
 
 //lab5 function3 2411268
-static int
-copy_mm(uint32_t clone_flags, struct proc_struct *proc)
+// 创建子进程的 mm 和根页表
+static int copy_mm(uint32_t clone_flags, struct proc_struct *proc)
 {
     struct mm_struct *old_mm = current->mm;
-    if (old_mm == NULL)
+    if (old_mm == NULL) // 没有需要继承的用户地址空间，直接 return
     {
         return 0;
     }
 
     struct mm_struct *mm = old_mm;
-    if (!(clone_flags & CLONE_VM))
+    if (!(clone_flags & CLONE_VM)) // CLONE_VM 表示要不要共享 mm 和页表
     {
         mm = mm_create();
         if (mm == NULL)
         {
             return -E_NO_MEM;
         }
-
+        // 不共享的话就创建子进程自己的 mm 和根页表
         int ret = setup_pgdir(mm);
         if (ret != 0)
         {
             mm_destroy(mm);
             return ret;
         }
-
+        // 按父进程的 VMA 和用户页表建立子进程的对应结构
+        // 这里上锁是为了防止共享同一个 mm 的进程同时 fork
         lock_mm(old_mm);
         ret = dup_mmap(mm, old_mm);
         unlock_mm(old_mm);
@@ -459,9 +458,10 @@ load_segment(struct mm_struct *mm, const unsigned char *binary, size_t size,
     return 0;
 }
 
-static int
-load_icode(unsigned char *binary, size_t size)
+// 建立新地址空间，准备用户态现场
+static int load_icode(unsigned char *binary, size_t size)
 {
+    // 识别 ELF 的格式和目标架构，读取 ELF 头
     enum { ELFCLASS64 = 2, ELFDATA2LSB = 1, EV_CURRENT = 1,
            ET_EXEC = 2, EM_RISCV = 243, INITIAL_STACK_PAGES = 4 };
     struct elfhdr elf;
@@ -481,6 +481,7 @@ load_icode(unsigned char *binary, size_t size)
         return -E_INVAL_ELF;
     }
 
+    // 	mm_create() 创建地址空间描述结构，setup_pgdir() 分配新根页表并复制启动根页表的内容，保留内核映射
     struct mm_struct *mm = mm_create();
     if (mm == NULL)
     {
@@ -493,6 +494,7 @@ load_icode(unsigned char *binary, size_t size)
         return ret;
     }
 
+    // 装载 ELF 并确认入口可执行
     bool executable_entry = 0;
     for (size_t i = 0; i < elf.e_phnum; i++)
     {
@@ -519,6 +521,7 @@ load_icode(unsigned char *binary, size_t size)
         goto bad_mm;
     }
 
+    // 建立用户栈，分配 4 个用户页
     ret = mm_map(mm, USTACKTOP - USTACKSIZE, USTACKSIZE,
                  VM_READ | VM_WRITE | VM_STACK, NULL);
     if (ret != 0)
@@ -539,6 +542,7 @@ load_icode(unsigned char *binary, size_t size)
         memset(page2kva(page), 0, PGSIZE);
     }
 
+    // 设置用户态现场
     struct trapframe *tf = current->tf;
     uintptr_t status = tf->status;
     memset(tf, 0, sizeof(*tf));
@@ -546,6 +550,7 @@ load_icode(unsigned char *binary, size_t size)
     tf->gpr.sp = USTACKTOP;
     tf->status = (status & ~(uintptr_t)(SSTATUS_SPP | SSTATUS_SIE)) | SSTATUS_SPIE;
 
+    // 启用新页表
     mm_count_inc(mm);
     current->mm = mm;
     current->pgdir = PADDR(mm->pgdir);
@@ -562,17 +567,17 @@ bad_mm:
     return ret;
 }
 
-int
-do_execve(const char *name, size_t len, unsigned char *binary, size_t size)
+// 组织当前进程的映像替换
+int do_execve(const char *name, size_t len, unsigned char *binary, size_t size)
 {
     struct mm_struct *old_mm = current->mm;
-    const bool from_user = old_mm != NULL;
+    const bool from_user = old_mm != NULL; // 判断是不是启动第一个用户程序
     char proc_name[PROC_NAME_LEN + 1] = {0};
-    if (len > PROC_NAME_LEN)
+    if (len > PROC_NAME_LEN) // 做 name 长度截断
     {
         len = PROC_NAME_LEN;
     }
-    if (len != 0 && !copy_from_user(old_mm, proc_name, name, len, 0))
+    if (len != 0 && !copy_from_user(old_mm, proc_name, name, len, 0)) // 检查源地址并把名字复制到内核缓冲区
     {
         return -E_INVAL;
     }
@@ -585,17 +590,21 @@ do_execve(const char *name, size_t len, unsigned char *binary, size_t size)
     struct Page *snapshot = NULL;
     if (from_user)
     {
+        // 检查 ELF 源区间属于用户地址范围，并被有读权限的 VMA 覆盖
         if (!user_mem_check(old_mm, (uintptr_t)binary, size, 0))
         {
             return -E_INVAL;
         }
         // Read the image while the original address space is still active.
+        // 分配能装下整个 ELF 的连续物理页
         snapshot_pages = size / PGSIZE + (size % PGSIZE != 0);
         snapshot = alloc_pages(snapshot_pages);
         if (snapshot == NULL)
         {
             return -E_NO_MEM;
         }
+        // 用内核虚拟地址访问这些页，在旧地址空间还生效时把 ELF 复制出来
+        // 失败就释放副本，成功就让后续装载读取副本
         unsigned char *copy = page2kva(snapshot);
         if (!copy_from_user(old_mm, copy, binary, size, 0))
         {
@@ -604,6 +613,7 @@ do_execve(const char *name, size_t len, unsigned char *binary, size_t size)
         }
         binary = copy;
 
+        // 后面做安全释放检查
         lsatp(boot_pgdir_pa);
         flush_tlb();
         current->pgdir = boot_pgdir_pa;
@@ -616,21 +626,21 @@ do_execve(const char *name, size_t len, unsigned char *binary, size_t size)
         }
     }
 
+    // 调用装载器装载 ELF 然后释放 ELF 副本
     int ret = load_icode(binary, size);
     if (snapshot != NULL)
     {
         free_pages(snapshot, snapshot_pages);
     }
-    if (ret != 0)
+    if (ret != 0) // 装载失败调用 do_exit()
     {
         return from_user ? do_exit(ret) : ret;
     }
-    set_proc_name(current, proc_name);
+    set_proc_name(current, proc_name); // 更新当前进程名
     return 0;
 }
 
-int
-do_wait(int pid, int *code_store)
+int do_wait(int pid, int *code_store) // pid == 0 表示等待任意子进程，pid > 0 表示等待指定子进程
 {
     if (pid < 0)
     {
@@ -640,12 +650,13 @@ do_wait(int pid, int *code_store)
     {
         bool intr_flag;
         local_intr_save(intr_flag);
+        // 如果正在等待的父进程已被标记为应退出，先恢复中断状态，再调用 do_exit(-E_KILLED)
         if (current->flags & PF_EXITING)
         {
             local_intr_restore(intr_flag);
             return do_exit(-E_KILLED);
         }
-
+        // 找符合条件的子进程
         bool found = 0;
         struct proc_struct *child;
         for (child = current->cptr; child != NULL; child = child->optr)
@@ -664,14 +675,16 @@ do_wait(int pid, int *code_store)
             local_intr_restore(intr_flag);
             return -E_BAD_PROC;
         }
-        if (child != NULL)
+        if (child != NULL) // 找到了可回收的僵尸进程
         {
+            // 如果调用方提供了 code_store，先尝试写回 exit_code
             if (code_store != NULL && !copy_to_user(current->mm, code_store,
                                                     &child->exit_code, sizeof(*code_store)))
             {
                 local_intr_restore(intr_flag);
                 return -E_INVAL;
             }
+            // 从 PID 哈希表和全局进程链表摘掉它，更新父子和兄弟关系，并减少 nr_process
             unhash_proc(child);
             remove_links(child);
             local_intr_restore(intr_flag);
@@ -681,6 +694,7 @@ do_wait(int pid, int *code_store)
         }
 
         // Publish the wait before another process can exit and wake us.
+        // 说明有匹配的子进程，但它们还没退出
         current->state = PROC_SLEEPING;
         current->wait_state = WT_CHILD;
         schedule();
@@ -691,8 +705,7 @@ do_wait(int pid, int *code_store)
 
 //lab5 function3 2411268
 // 分配线程所需的资源，准备好以后再登记和唤醒。
-int
-do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
+int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
 {
     // 进程数达到上限时，在分配资源前返回错误。
     if (nr_process >= MAX_PROCESS)
@@ -706,7 +719,7 @@ do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
     {
         return -E_NO_MEM;
     }
-    proc->parent = current;
+    proc->parent = current; // 将当前执行 fork() 的进程设为子进程的父进程
 
     // 给子线程分配内核栈。失败时只需释放 PCB。
     int ret = setup_kstack(proc);
@@ -715,7 +728,7 @@ do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
         goto free_proc;
     }
     // 处理地址空间。失败时需要释放已经分配的栈和 PCB。
-    ret = copy_mm(clone_flags, proc);
+    ret = copy_mm(clone_flags, proc); // 创建子进程的 mm 和根页表
     if (ret != 0)
     {
         goto free_kstack;
@@ -747,15 +760,15 @@ free_proc:
 
 
 //lab5 function4 2411268
-int
-do_exit(int error_code)
+// 让当前进程进入僵尸态
+int do_exit(int error_code)
 {
     struct proc_struct *proc = current;
-    if (proc == idleproc || proc == initproc)
+    if (proc == idleproc || proc == initproc) // 这两个进程不能走这条路径
     {
         panic("idleproc and initproc cannot exit");
     }
-
+    // mm 非空，则先让 CPU 切回启动内核页表，并刷新 tlb，更新 PCB，最后解除当前引用
     struct mm_struct *mm = proc->mm;
     if (mm != NULL)
     {
@@ -770,7 +783,7 @@ do_exit(int error_code)
             mm_destroy(mm);
         }
     }
-
+    // 标记为僵尸态，然后唤醒父线程
     bool intr_flag;
     local_intr_save(intr_flag);
     proc->exit_code = error_code;
@@ -781,7 +794,7 @@ do_exit(int error_code)
     {
         wakeup_proc(parent);
     }
-
+    // 如果还有子进程的话就交给 initproc，沿 cptr 和 optr 遍历
     if (proc->cptr != NULL)
     {
         struct proc_struct *oldest = proc->cptr;
@@ -794,6 +807,7 @@ do_exit(int error_code)
         }
 
         // Move the whole sibling chain without changing the process registry.
+        // 如果移交的子进程有 ZOMBIE 的话同样的唤醒 initproc 来回收
         oldest->optr = initproc->cptr;
         if (initproc->cptr != NULL)
         {
@@ -806,53 +820,58 @@ do_exit(int error_code)
             wakeup_proc(initproc);
         }
     }
+    // 恢复中断后重新调度
     local_intr_restore(intr_flag);
 
     schedule();
     panic("zombie process resumed after schedule");
 }
 
-int
-do_yield(void)
+// 设置重新调度标记
+int do_yield(void)
 {
     current->need_resched = 1;
     return 0;
 }
 
-int
-do_kill(int pid)
+// 查找目标，标记退出，按需唤醒
+int do_kill(int pid)
 {
     int ret = -E_INVAL;
     bool intr_flag;
     local_intr_save(intr_flag);
     struct proc_struct *proc = find_proc(pid);
+    // 只有目标存在且允许被终止，才进入处理
     if (proc != NULL && proc != idleproc && proc != initproc)
     {
+        // 目标已经收到退出请求，或已经退出并等待回收，返回 -E_KILLED
         if ((proc->flags & PF_EXITING) || proc->state == PROC_ZOMBIE)
         {
             ret = -E_KILLED;
         }
         else
         {
-            proc->flags |= PF_EXITING;
+            proc->flags |= PF_EXITING; // 给目标 PCB 加上退出请求标记
+            // 如果目标正在进行可中断的等待，调用 wakeup_proc(proc)，让它有机会被调度并处理退出请求
             if (proc->state == PROC_SLEEPING && (proc->wait_state & WT_INTERRUPTED))
             {
                 wakeup_proc(proc);
             }
-            ret = 0;
+            ret = 0; // 表示退出请求登记成功
         }
     }
     local_intr_restore(intr_flag);
     return ret;
 }
 
-
+// 先用 cprintf() 打印当前进程的 PID 和要执行的程序名，再调用 kernel_execve()
 #define __KERNEL_EXECVE(name, binary, size) ({           \
     cprintf("kernel_execve: pid = %d, name = \"%s\".\n", \
             current->pid, name);                         \
     kernel_execve(name, binary, (size_t)(size));         \
 })
 
+// 根据程序名拼出符号
 #define KERNEL_EXECVE(x) ({                                    \
     extern unsigned char _binary_obj___user_##x##_out_start[], \
         _binary_obj___user_##x##_out_size[];                   \
@@ -860,22 +879,24 @@ do_kill(int pid)
                     _binary_obj___user_##x##_out_size);        \
 })
 
+// 直接把 xstart 和 xsize 用作 extern 声明中的符号名，然后用 #x 得到程序名字符串，再交给 __KERNEL_EXECVE()
 #define __KERNEL_EXECVE2(x, xstart, xsize) ({   \
     extern unsigned char xstart[], xsize[];     \
     __KERNEL_EXECVE(#x, xstart, (size_t)xsize); \
 })
 
+// 先展开参数，再字符串化
 #define KERNEL_EXECVE2(x, xstart, xsize) __KERNEL_EXECVE2(x, xstart, xsize)
 
 
 //lab5 function2 2412414
-static int
-kernel_execve(const char *name, unsigned char *binary, size_t size)
+// 装载 ELF，恢复现场并进入 U 态
+static int kernel_execve(const char *name, unsigned char *binary, size_t size)
 {
     struct trapframe *tf = (struct trapframe *)(current->kstack + KSTACKSIZE) - 1;
-    current->tf = tf;
+    current->tf = tf; // 指向栈顶预留的现场位置
     tf->status = read_csr(sstatus);
-    int ret = do_execve(name, strlen(name), binary, size);
+    int ret = do_execve(name, strlen(name), binary, size); // 调用装载流程
     if (ret != 0)
     {
         cprintf("kernel_execve: name = \"%s\", error = %e.\n", name, ret);
@@ -883,12 +904,14 @@ kernel_execve(const char *name, unsigned char *binary, size_t size)
     }
 
     intr_disable();
-    forkrets(tf);
+    forkrets(tf); 
+    // 汇编把 sp 设为 tf，跳到 __trapret 恢复寄存器，再执行 sret
+    // 此时 SPP = 0，CPU 进入 U 态，从 ELF 入口开始执行并使用用户栈。
     panic("kernel_execve returned from forkrets");
 }
 
-static int
-user_main(void *arg)
+// 选择要装载的用户 ELF
+static int user_main(void *arg)
 {
 #ifdef TEST
     return KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE);
@@ -897,27 +920,28 @@ user_main(void *arg)
 #endif
 }
 
-static int
-init_main(void *arg)
+// 创建子线程，等待并回收它
+static int init_main(void *arg)
 {
-    kmalloc_trim();
+    kmalloc_trim(); // 把内核堆里完全空闲的整页交还给物理页分配器
+    // 分别记录启动前的空闲物理页数、已分配量、进程总数
     const size_t free_pages_before = nr_free_pages();
     const size_t allocated_before = kallocated();
     const int processes_before = nr_process;
 
-    int pid = kernel_thread(user_main, NULL, 0);
+    int pid = kernel_thread(user_main, NULL, 0); // 创建一个子内核线程，入口是 user_main
     if (pid < 0)
     {
         panic("cannot create user_main (error %e)", pid);
     }
     int ret;
-    while ((ret = do_wait(0, NULL)) == 0)
+    while ((ret = do_wait(0, NULL)) == 0) // 反复等待并回收子进程，回收子进程会返回 0
     {
     }
     assert(ret == -E_BAD_PROC && current == initproc && current->cptr == NULL);
     assert(nr_process == processes_before);
     cprintf("all user-mode processes have quit.\n");
-
+    // 比较前后两项内存统计是否有差异
     kmalloc_trim();
     const size_t free_pages_after = nr_free_pages();
     if (free_pages_after == free_pages_before && kallocated() == allocated_before)

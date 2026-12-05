@@ -1,0 +1,2 @@
+# 第一个用户进程怎么跑起来
+proc_init() -> init_main() -> kernel_thread(user_main) -> user_main() -> kernel_execve() -> do_execve() -> load_icode() -> epc = ELF_entry, sp = USTACKTOP, SPP = 0 -> 返回 kernel_execve() -> forkrets() -> __Strapret -> sret -> 进入 U 态
