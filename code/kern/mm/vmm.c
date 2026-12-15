@@ -202,33 +202,7 @@ out:
     return ret;
 }
 
-//lab5 function3 2411268
-// 逐段复制父进程的 VMA
-int dup_mmap(struct mm_struct *to, struct mm_struct *from)
-{
-    list_entry_t *list = &from->mmap_list;
-    // 遍历父进程的 VMA 链表
-    for (list_entry_t *le = list_next(list); le != list; le = list_next(le))
-    {
-        struct vma_struct *src = le2vma(le, list_link); // 从链表节点取得所属的父进程 VMA
-        struct vma_struct *dst = vma_create(src->vm_start, src->vm_end, src->vm_flags); // 创建一个独立的子 VMA，保留相同的虚拟起止地址和逻辑权限
-        if (dst == NULL)
-        {
-            return -E_NO_MEM;
-        }
-
-        // Track the range before copying so exit_mmap can reclaim a partial copy.
-        insert_vma_struct(to, dst); // 把子 VMA 挂到子进程的 mm
-        int ret = copy_range(to->pgdir, from->pgdir, src->vm_start, src->vm_end); // 复制页表映射
-        if (ret != 0)
-        {
-            return ret;
-        }
-    }
-    return 0;
-}
-
-
+//lab5  请补充你在lab5中的代码
 
 void exit_mmap(struct mm_struct *mm)
 {
@@ -257,98 +231,11 @@ bool copy_from_user(struct mm_struct *mm, void *dst, const void *src, size_t len
     return 1;
 }
 
-bool user_mem_mapped(struct mm_struct *mm, uintptr_t addr, size_t len, bool write)
-{
-    if (mm == NULL || mm->pgdir == NULL || len > (uintptr_t)-1 - addr ||
-        !user_mem_check(mm, addr, len, write))
-    {
-        return 0;
-    }
-
-    const pte_t required = PTE_V | PTE_U | PTE_R;
-    const uintptr_t end = addr + len;
-    for (uintptr_t va = ROUNDDOWN(addr, PGSIZE); va < end; va += PGSIZE)
-    {
-        pte_t *pte = get_pte(mm->pgdir, va, 0);
-        if (pte == NULL || (*pte & required) != required ||
-            (write && !(*pte & (PTE_W | PTE_COW))))
-        {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-int resolve_cow(struct mm_struct *mm, uintptr_t addr)
-{
-    if (mm == NULL || mm->pgdir == NULL || !user_mem_check(mm, addr, 1, 1))
-    {
-        return -E_INVAL;
-    }
-
-    // On this single-hart kernel, keep the refcount check and PTE update together.
-    bool intr_flag;
-    local_intr_save(intr_flag);
-    int ret = -E_INVAL;
-    uintptr_t va = ROUNDDOWN(addr, PGSIZE);
-    pte_t *pte = get_pte(mm->pgdir, va, 0);
-    const pte_t required = PTE_V | PTE_U | PTE_R | PTE_COW;
-    if (pte == NULL || (*pte & (required | PTE_W)) != required)
-    {
-        goto out;
-    }
-
-    struct Page *page = pte2page(*pte);
-    uint32_t perm = (*pte & PTE_FLAG_MASK & ~PTE_COW) | PTE_W;
-    if (page_ref(page) == 1)
-    {
-        ret = page_insert(mm->pgdir, page, va, perm);
-        goto out;
-    }
-
-    struct Page *private_page = alloc_page();
-    if (private_page == NULL)
-    {
-        ret = -E_NO_MEM;
-        goto out;
-    }
-    memcpy(page2kva(private_page), page2kva(page), PGSIZE);
-    ret = page_insert(mm->pgdir, private_page, va, perm);
-    if (ret != 0)
-    {
-        free_page(private_page);
-    }
-
-out:
-    local_intr_restore(intr_flag);
-    return ret;
-}
-
 bool copy_to_user(struct mm_struct *mm, void *dst, const void *src, size_t len)
 {
-    uintptr_t start = (uintptr_t)dst;
-    if (mm == NULL)
+    if (!user_mem_check(mm, (uintptr_t)dst, len, 1))
     {
-        if (!user_mem_check(NULL, start, len, 1))
-        {
-            return 0;
-        }
-    }
-    else
-    {
-        if (!user_mem_mapped(mm, start, len, 1))
-        {
-            return 0;
-        }
-        // Prepare every page before copying any bytes of the caller's data.
-        for (uintptr_t va = ROUNDDOWN(start, PGSIZE); va < start + len; va += PGSIZE)
-        {
-            pte_t *pte = get_pte(mm->pgdir, va, 0);
-            if ((*pte & PTE_COW) && resolve_cow(mm, va) != 0)
-            {
-                return 0;
-            }
-        }
+        return 0;
     }
     memcpy(dst, src, len);
     return 1;

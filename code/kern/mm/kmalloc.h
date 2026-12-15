@@ -5,7 +5,6 @@
 
 #define KMALLOC_MAX_ORDER 10
 
-void kmalloc_trim(void);
 void kmalloc_init(void);
 
 void *kmalloc(size_t n);
