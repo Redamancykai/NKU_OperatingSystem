@@ -5,6 +5,7 @@
 #include <memlayout.h>
 #include <mmu.h>
 #include <pmm.h>
+#include <proc.h>
 #include <sbi.h>
 #include <dtb.h>
 #include <stdio.h>
@@ -88,6 +89,57 @@ size_t nr_free_pages(void)
 }
 
 //lab2 请补充你在lab2中的代码
+//lab2 function1 2411268
+static void page_init(void) {
+    extern char end[];
+    uint64_t mem_base = get_memory_base();
+    uint64_t mem_size = get_memory_size();
+    uint64_t mem_end = mem_base + mem_size;
+
+    va_pa_offset = PHYSICAL_MEMORY_OFFSET;
+    if (mem_base != DRAM_BASE || mem_size == 0 || mem_end < mem_base) {
+        panic("invalid physical memory range from DTB");
+    }
+
+    cprintf("physical memory map:\n");
+    cprintf("  memory: 0x%016lx, [0x%016lx, 0x%016lx].\n",
+            mem_size, mem_base, mem_end - 1);
+
+    // Manage only complete pages within the kernel's supported physical range.
+    uintptr_t maxpa = ROUNDDOWN(
+        mem_end < PHYSICAL_MEMORY_END ? mem_end : PHYSICAL_MEMORY_END, PGSIZE);
+    uintptr_t kernel_end_pa = PADDR((uintptr_t)end);
+    if (maxpa <= DRAM_BASE || kernel_end_pa < KERNEL_BEGIN_PADDR ||
+        kernel_end_pa > maxpa) {
+        panic("physical memory cannot contain the kernel");
+    }
+
+    npage = PPN(maxpa);
+    pages = (struct Page *)ROUNDUP((uintptr_t)end, PGSIZE);
+    uintptr_t pages_pa = PADDR((uintptr_t)pages);
+    size_t page_count = npage - nbase;
+
+    // Check the entire descriptor array before writing any of its entries.
+    if (pages_pa > maxpa ||
+        page_count > (maxpa - pages_pa) / sizeof(struct Page)) {
+        panic("not enough physical memory for page descriptors");
+    }
+
+    for (size_t i = 0; i < page_count; i++) {
+        struct Page *page = &pages[i];
+        page->flags = 0;
+        page->property = 0;
+        set_page_ref(page, 0);
+        SetPageReserved(page);
+    }
+
+    // Keep OpenSBI, the kernel, descriptors, and alignment gaps reserved.
+    uintptr_t freemem = ROUNDUP(
+        pages_pa + page_count * sizeof(struct Page), PGSIZE);
+    if (freemem < maxpa) {
+        init_memmap(pa2page(freemem), (maxpa - freemem) / PGSIZE);
+    }
+}
 
 // boot_map_segment - setup&enable the paging mechanism
 // parameters
@@ -183,7 +235,7 @@ pte_t *get_pte(pde_t *pgdir, uintptr_t la, bool create)
         set_page_ref(page, 1);
         uintptr_t pa = page2pa(page);
         memset(KADDR(pa), 0, PGSIZE);
-        *pdep1 = pte_create(page2ppn(page), PTE_U | PTE_V);
+        *pdep1 = ptd_create(page2ppn(page));
     }
 
     pde_t *pdep0 = &((pde_t *)KADDR(PDE_ADDR(*pdep1)))[PDX0(la)];
@@ -197,7 +249,7 @@ pte_t *get_pte(pde_t *pgdir, uintptr_t la, bool create)
         set_page_ref(page, 1);
         uintptr_t pa = page2pa(page);
         memset(KADDR(pa), 0, PGSIZE);
-        *pdep0 = pte_create(page2ppn(page), PTE_U | PTE_V);
+        *pdep0 = ptd_create(page2ppn(page));
     }
     return &((pte_t *)KADDR(PDE_ADDR(*pdep0)))[PTX(la)];
 }
@@ -320,8 +372,111 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
 }
 
 //lab4 请补充你在lab4中的代码
+//LAB4 function1 2411268
+
+static void sync_page_table(pde_t *pgdir, uintptr_t la, bool directory_changed)
+{
+    // The framework's SFENCE.VMA helpers do not include compiler barriers.
+    asm volatile("" ::: "memory");
+    if (directory_changed)
+    {
+        flush_tlb();
+    }
+    else
+    {
+        tlb_invalidate(pgdir, la);
+    }
+    asm volatile("" ::: "memory");
+}
+
+int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm)
+{
+    pte_t *ptep;
+    struct Page *old_page = get_page(pgdir, la, &ptep);
+    bool directory_changed = ptep == NULL;
+
+    if (directory_changed)
+    {
+        pde_t *root_entry = &pgdir[PDX1(la)];
+        pde_t saved_entry = *root_entry;
+        ptep = get_pte(pgdir, la, 1);
+        if (ptep == NULL)
+        {
+            // The first page-table allocation can succeed before the second fails.
+            if (!(saved_entry & PTE_V) && (*root_entry & PTE_V))
+            {
+                struct Page *table_page = pde2page(*root_entry);
+                *root_entry = saved_entry;
+                sync_page_table(pgdir, la, 1);
+                free_page(table_page);
+            }
+            return -E_NO_MEM;
+        }
+    }
+
+    if (old_page != page)
+    {
+        page_ref_inc(page);
+    }
+    *ptep = pte_create(page2ppn(page), perm);
+    sync_page_table(pgdir, la, directory_changed);
+
+    if (old_page != NULL && old_page != page && page_ref_dec(old_page) == 0)
+    {
+        free_page(old_page);
+    }
+    return 0;
+}
+
+void page_remove(pde_t *pgdir, uintptr_t la)
+{
+    pte_t *ptep = get_pte(pgdir, la, 0);
+    if (ptep != NULL)
+    {
+        page_remove_pte(pgdir, la, ptep);
+    }
+}
 
 //lab5 请补充你在lab5中的代码
+//lab5 function3 2411268
+// The child page table is private and cannot run until fork completes.
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
+{
+    assert(start % PGSIZE == 0 && end % PGSIZE == 0);
+    assert(USER_ACCESS(start, end));
+
+    for (uintptr_t va = start; va < end;)
+    {
+        pte_t *pte = get_pte(from, va, 0); // 查询当前虚拟地址 va 在父页表里的 PTE
+        if (pte == NULL) // 缺少叶级页表的可以跳过
+        {
+            va = ROUNDDOWN(va, PTSIZE) + PTSIZE;
+            continue;
+        }
+        if (*pte & PTE_V)
+        {
+            struct Page *page = pte2page(*pte);
+            uint32_t perm = *pte & PTE_FLAG_MASK;
+            bool was_writable = (perm & PTE_W) != 0; // 找到父进程映射的物理页，取得 PTE 标志
+            if (!share && was_writable) // 对原本可写的页，清除子映射的硬件写权限并设置 COW 标记
+            {
+                perm = (perm & ~PTE_W) | PTE_COW;
+            }
+            int ret = page_insert(to, page, va, perm); // 在子页表中用同一个虚拟地址映射同一个物理页
+            if (ret != 0)
+            {
+                return ret;
+            }
+            if (!share && was_writable) // 子映射成功后，若父页原本可写，也将父 PTE 改为只读加 COW，并使对应的旧 TLB 转换失效
+            {
+                *pte = (*pte & ~PTE_W) | PTE_COW;
+                sync_page_table(from, va, 0);
+            }
+        }
+        va += PGSIZE;
+    }
+    return 0;
+}
 
 
 
@@ -394,7 +549,7 @@ static void check_pgdir(void)
     assert((ptep = get_pte(boot_pgdir_va, PGSIZE, 0)) != NULL);
     assert(*ptep & PTE_U);
     assert(*ptep & PTE_W);
-    assert(boot_pgdir_va[0] & PTE_U);
+    assert((boot_pgdir_va[0] & (PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D)) == PTE_V);
     assert(page_ref(p2) == 1);
 
     assert(page_insert(boot_pgdir_va, p1, PGSIZE, 0) == 0);
@@ -427,16 +582,18 @@ static void check_pgdir(void)
 
 static void check_boot_pgdir(void)
 {
-    size_t nr_free_store;
-    pte_t *ptep;
-    int i;
+    size_t nr_free_store = nr_free_pages();
 
-    nr_free_store = nr_free_pages();
-
-    for (i = ROUNDDOWN(KERNBASE, PGSIZE); i < npage * PGSIZE; i += PGSIZE)
+    // The boot kernel mapping uses a 1 GiB leaf in the root page table.
+    const uintptr_t offset_mask = ((uintptr_t)1 << PDX1SHIFT) - 1;
+    const pde_t leaf_flags = PTE_V | PTE_R | PTE_W | PTE_X;
+    for (uintptr_t pa = nbase * PGSIZE; pa < npage * PGSIZE; pa += PGSIZE)
     {
-        assert((ptep = get_pte(boot_pgdir_va, (uintptr_t)KADDR(i), 0)) != NULL);
-        assert(PTE_ADDR(*ptep) == i);
+        uintptr_t va = (uintptr_t)KADDR(pa);
+        pde_t leaf = boot_pgdir_va[PDX1(va)];
+        assert((leaf & leaf_flags) == leaf_flags);
+        assert((PDE_ADDR(leaf) & offset_mask) == 0);
+        assert(PDE_ADDR(leaf) + (va & offset_mask) == pa);
     }
 
     assert(boot_pgdir_va[0] == 0);
@@ -521,4 +678,53 @@ static int get_pgtable_items(size_t left, size_t right, size_t start,
         return perm;
     }
     return 0;
+}
+
+//lab5 function1 2412414
+static void
+print_user_mappings(const pte_t *table, uintptr_t base, size_t span)
+{
+    for (size_t i = 0; i < NPTEENTRY; i++)
+    {
+        uintptr_t start = base + i * span;
+        if (start >= USERTOP)
+        {
+            break;
+        }
+        uintptr_t end = start + span;
+        pte_t pte = table[i];
+        if (end <= USERBASE || !(pte & PTE_V))
+        {
+            continue;
+        }
+
+        pte_t perm = pte & (PTE_R | PTE_W | PTE_X);
+        if (perm == 0)
+        {
+            if (span > PGSIZE)
+            {
+                print_user_mappings(KADDR(PDE_ADDR(pte)), start, span / NPTEENTRY);
+            }
+        }
+        else if ((pte & PTE_U) && (!(perm & PTE_W) || (perm & PTE_R)))
+        {
+            cprintf("  [0x%016lx, 0x%016lx) %c%c%c\n",
+                    start < USERBASE ? (uintptr_t)USERBASE : start,
+                    end > USERTOP ? (uintptr_t)USERTOP : end,
+                    perm & PTE_R ? 'r' : '-',
+                    perm & PTE_W ? 'w' : '-',
+                    perm & PTE_X ? 'x' : '-');
+        }
+    }
+}
+
+void
+print_pgdir(void)
+{
+    if (current == NULL || current->mm == NULL || current->mm->pgdir == NULL)
+    {
+        return;
+    }
+
+    print_user_mappings(current->mm->pgdir, 0, PDSIZE);
 }

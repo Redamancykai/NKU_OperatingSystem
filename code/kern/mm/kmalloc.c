@@ -87,7 +87,7 @@ static void *__slob_get_free_pages(gfp_t gfp, int order)
 
 #define __slob_get_free_page(gfp) __slob_get_free_pages(gfp, 0)
 
-static inline void __slob_free_pages(unsigned long kva, int order)
+static inline void __slob_free_pages(void *kva, int order)
 {
 	free_pages(kva2page(kva), 1 << order);
 }
@@ -193,6 +193,53 @@ static void slob_free(void *block, int size)
 	spin_unlock_irqrestore(&slob_lock, flags);
 }
 
+void kmalloc_trim(void)
+{
+    unsigned long flags;
+    spin_lock_irqsave(&slob_lock, flags);
+    slob_t *prev = &arena;
+    slobfree = &arena;
+
+    while (prev->next != &arena)
+    {
+        slob_t *block = prev->next;
+        uintptr_t start = (uintptr_t)block;
+        uintptr_t end = (uintptr_t)(block + block->units);
+        uintptr_t page_start = ROUNDUP(start, PAGE_SIZE);
+        uintptr_t page_end = ROUNDDOWN(end, PAGE_SIZE);
+        if (page_start >= page_end)
+        {
+            prev = block;
+            continue;
+        }
+
+        slob_t *next = block->next;
+        if (page_end < end)
+        {
+            slob_t *tail = (slob_t *)page_end;
+            tail->units = (end - page_end) / SLOB_UNIT;
+            tail->next = next;
+            next = tail;
+        }
+        if (start < page_start)
+        {
+            block->units = (page_start - start) / SLOB_UNIT;
+            block->next = next;
+            prev = block;
+        }
+        else
+        {
+            prev->next = next;
+        }
+
+        for (uintptr_t addr = page_start; addr < page_end; addr += PAGE_SIZE)
+        {
+            free_page(kva2page((void *)addr));
+        }
+    }
+    spin_unlock_irqrestore(&slob_lock, flags);
+}
+
 void slob_init(void)
 {
 	cprintf("use SLOB allocator\n");
@@ -281,7 +328,7 @@ void kfree(void *block)
 			{
 				*last = bb->next;
 				spin_unlock_irqrestore(&block_lock, flags);
-				__slob_free_pages((unsigned long)block, bb->order);
+				__slob_free_pages(block, bb->order);
 				slob_free(bb, sizeof(bigblock_t));
 				return;
 			}

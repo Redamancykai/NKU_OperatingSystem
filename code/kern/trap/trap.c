@@ -96,11 +96,94 @@ void print_regs(struct pushregs *gpr)
 extern struct mm_struct *check_mm_struct;
 
 //lab6 function1-2 YOUR CODE update interrupt_handler
+//lab3 请补充你在lab3中的代码
+//lab3 function2 2412414
+void interrupt_handler(struct trapframe *tf) {
+    uintptr_t cause = tf->cause & ~((uintptr_t)1 << 63);
+
+    switch (cause) {
+        case IRQ_U_SOFT:
+            cprintf("User software interrupt\n");
+            break;
+        case IRQ_S_SOFT:
+            cprintf("Supervisor software interrupt\n");
+            break;
+        case IRQ_M_SOFT:
+            cprintf("Machine software interrupt\n");
+            break;
+        case IRQ_U_TIMER:
+            cprintf("User timer interrupt\n");
+            break;
+        case IRQ_S_TIMER:
+            clock_set_next_event();
+            ++ticks;
+            // 用户态和内核态的节拍都交给调度框架处理。
+            if (current != NULL) {
+                sched_class_proc_tick(current);
+            }
+            if (ticks % TICK_NUM == 0) {
+                print_ticks();
+            }
+            break;
+        case IRQ_M_TIMER:
+            cprintf("Machine timer interrupt\n");
+            break;
+        case IRQ_U_EXT:
+            cprintf("User external interrupt\n");
+            break;
+        case IRQ_S_EXT:
+            cprintf("Supervisor external interrupt\n");
+            break;
+        case IRQ_M_EXT:
+            cprintf("Machine external interrupt\n");
+            break;
+        default:
+            cprintf("Unknown interrupt: cause %llu\n",
+                    (unsigned long long)cause);
+            print_trapframe(tf);
+            break;
+    }
+}
 
 void kernel_execve_ret(struct trapframe *tf, uintptr_t kstacktop);
 
 
 //lab5 请补充你在lab5中的代码
+//lab5 function1 2412414 update exception_handler
+void exception_handler(struct trapframe *tf) {
+    // 判断异常是否是 U 态的 ecall 触发
+    if (tf->cause == CAUSE_USER_ECALL) {
+        tf->epc += 4; // 返回地址移到下一条指令，避免返回后重复执行同一条 ecall
+        syscall(); // 进入内核分发器
+        return;
+    }
+
+    if (!trap_in_kernel(tf)) {
+        if (tf->cause == CAUSE_STORE_PAGE_FAULT && current != NULL &&
+            resolve_cow(current->mm, tf->tval) == 0) {
+            return; // Retry the faulting store.
+        }
+        print_trapframe(tf);
+        do_exit(-E_KILLED);
+        return;
+    }
+
+    switch (tf->cause) {
+        case CAUSE_ILLEGAL_INSTRUCTION:
+            cprintf("Illegal instruction at %p\n", (void *)tf->epc);
+            break;
+        case CAUSE_BREAKPOINT:
+            cprintf("Breakpoint at %p\n", (void *)tf->epc);
+            break;
+        default:
+            print_trapframe(tf);
+            return;
+    }
+
+    // Read only the first halfword, allowing instructions aligned to 2 bytes.
+    uint16_t instruction = *(const uint16_t *)tf->epc;
+    tf->epc += (instruction & 0x3) == 0x3 ? 4 : 2;
+}
 
 
 static inline void trap_dispatch(struct trapframe *tf)
