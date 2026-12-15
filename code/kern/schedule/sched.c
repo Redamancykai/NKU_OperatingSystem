@@ -55,7 +55,14 @@ void sched_init(void)
 {
     list_init(&timer_list);
 
+#ifdef USE_FIFO
+    sched_class = &fifo_sched_class;
+#ifdef FIFO_SELFTEST
+    fifo_selftest();
+#endif
+#else
     sched_class = &default_sched_class;
+#endif
 
     if (sched_class == NULL)
     {
