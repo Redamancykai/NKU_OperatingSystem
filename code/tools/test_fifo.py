@@ -1,6 +1,8 @@
 """Run from code/ with the RISC-V toolchain and QEMU on PATH."""
 import csv
+import os
 import re
+import select
 import subprocess
 import tempfile
 import time
@@ -28,29 +30,35 @@ def build(name, directory):
         subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
 
 
-def boot(name, path):
+def capture_qemu(work, path):
     command = ["qemu-system-riscv64", "-machine", "virt", "-nographic",
-               "-bios", "default", "-kernel", "bin/ucore.img"]
-    with path.open("w") as log, subprocess.Popen(command, stdout=log,
-                                                 stderr=subprocess.STDOUT) as vm:
+               "-bios", "default", "-kernel", "bin/ucore.img", "-monitor", "none"]
+    # 直接读管道，避免 WSL 在 Windows 文件系统上同时读写同一个日志。
+    raw = bytearray()
+    with subprocess.Popen(command, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as vm:
         try:
             deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                output = path.read_text(errors="replace")
-                if "init check memory pass." in output:
-                    break
-                if "panic" in output or vm.poll() is not None:
+            while b"init check memory pass." not in raw:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([vm.stdout], [], [], remaining)[0]:
+                    raise TimeoutError(path)
+                chunk = os.read(vm.stdout.fileno(), 8192)
+                raw.extend(chunk)
+                if not chunk or b"panic" in raw:
                     raise RuntimeError(path)
-                time.sleep(0.05)
-            else:
-                raise TimeoutError(path)
         finally:
-            if vm.poll() is None:
-                vm.terminate()
-                try:
-                    vm.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    vm.kill()
+            vm.terminate()
+            try:
+                vm.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                vm.kill()
+            path.write_bytes(raw)
+    # 日志按原字节保存，解析时移除可能插入行中的周期性时钟输出。
+    return raw.decode(errors="replace").replace("\r", "").replace("100 ticks\n", "")
+
+
+def boot(name, path):
+    output = capture_qemu(Path.cwd(), path)
     for marker in ("[FIFO] queue selftest PASS", "sched class: FIFO_scheduler",
                    f'name = "{name}"', f"[DONE] case={name}", "all user-mode processes have quit."):
         if marker not in output:

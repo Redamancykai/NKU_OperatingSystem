@@ -47,6 +47,11 @@ sys_fork(void) {
 }
 
 int
+sys_fork_with_estimate(uint32_t estimate) {
+    return syscall(SYS_fork_with_estimate, (uint64_t)estimate, 0ULL, 0ULL, 0ULL, 0ULL);
+}
+
+int
 sys_wait(int64_t pid, int *store) {
     return syscall(SYS_wait, pid, store);
 }

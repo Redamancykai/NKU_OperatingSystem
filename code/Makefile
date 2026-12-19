@@ -160,6 +160,11 @@ KCFLAGS		+= $(addprefix -I,$(KINCLUDE))
 
 $(call add_files_cc,$(call listf_cc,$(KSRCDIR)),kernel,$(KCFLAGS))
 
+# 独立运行调度器自测，默认构建及 make grade 仍用原有流程。
+ifneq ($(filter -DSCHED_SELFTEST,$(DEFS)),)
+$(call add_files_cc,tools/test_lab6.c tools/sched_selftest.c,kernel,$(KCFLAGS))
+endif
+
 KOBJS	= $(call read_packet,kernel libs)
 
 # create kernel target

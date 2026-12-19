@@ -717,6 +717,11 @@ int do_wait(int pid, int *code_store) // pid == 0 表示等待任意子进程，
 // 分配线程所需的资源，准备好以后再登记和唤醒。
 int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
 {
+    return do_fork_with_estimate(clone_flags, stack, tf, 0);
+}
+
+int do_fork_with_estimate(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf, uint32_t estimate)
+{
     // 进程数达到上限时，在分配资源前返回错误。
     if (nr_process >= MAX_PROCESS)
     {
@@ -730,6 +735,8 @@ int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
         return -E_NO_MEM;
     }
     proc->parent = current; // 将当前执行 fork() 的进程设为子进程的父进程
+    // wakeup_proc 会立即将新任务入队，首次入队就要能比较工作量。
+    proc->sjf_estimate = estimate;
 
     // 给子线程分配内核栈。失败时只需释放 PCB。
     int ret = setup_kstack(proc);

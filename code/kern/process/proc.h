@@ -62,6 +62,11 @@ struct proc_struct
     struct run_queue *rq;                   // running queue contains Process
     list_entry_t run_link;                  // the entry linked in run queue
     int time_slice;                         // time slice for occupying the CPU
+    uint32_t sjf_estimate;                 // 相对 CPU 工作量，0 表示未知
+#ifdef SCHED_STATS
+    // 只在对照实验中记录，以时钟节拍为单位。
+    uint32_t arrival_tick, first_tick, ready_since, wait_ticks;
+#endif
     skew_heap_entry_t lab6_run_pool;        // For lab6 only: the entry in the run pool
     uint32_t lab6_stride;                   // For lab6 only: the current stride of the process
     uint32_t lab6_priority;                 // For lab6 only: the priority of process, set by lab6_set_priority(uint32_t)
@@ -90,6 +95,7 @@ void lab6_set_priority(uint32_t priority);
 
 struct proc_struct *find_proc(int pid);
 int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf);
+int do_fork_with_estimate(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf, uint32_t estimate);
 int do_exit(int error_code);
 int do_yield(void);
 int do_execve(const char *name, size_t len, unsigned char *binary, size_t size);

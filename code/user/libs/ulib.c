@@ -16,6 +16,11 @@ fork(void) {
 }
 
 int
+fork_with_estimate(uint32_t estimate) {
+    return sys_fork_with_estimate(estimate);
+}
+
+int
 wait(void) {
     return sys_wait(0, NULL);
 }

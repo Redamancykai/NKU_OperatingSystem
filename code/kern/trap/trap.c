@@ -21,11 +21,8 @@
 
 static void print_ticks()
 {
+    // Lab 6 的 priority 要运行超过 200 个节拍，测试结束由 init_main 处理。
     cprintf("%d ticks\n", TICK_NUM);
-#ifdef DEBUG_GRADE
-    cprintf("End of Test.\n");
-    panic("EOT: kernel seems ok.");
-#endif
 }
 
 /* idt_init - initialize IDT to each of the entry points in kern/trap/vectors.S */
@@ -95,7 +92,7 @@ void print_regs(struct pushregs *gpr)
 
 extern struct mm_struct *check_mm_struct;
 
-//lab6 function1-2 YOUR CODE update interrupt_handler
+//lab6 function1-2 2411268 update interrupt_handler
 //lab3 请补充你在lab3中的代码
 //lab3 function2 2412414
 void interrupt_handler(struct trapframe *tf) {

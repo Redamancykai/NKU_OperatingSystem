@@ -32,7 +32,7 @@ static void run_tasks(const char *name, int count, const int *weights,
     {
         // fork 前采样近似到达时刻，统一使用系统启动后的毫秒数。
         arrivals[i] = gettime_msec();
-        int pid = fork();
+        int pid = weights ? fork_with_estimate(weights[i]) : fork();
         if (pid == 0)
         {
             work(i + 1, weights ? weights[i] : 1);
@@ -52,7 +52,10 @@ static void run_tasks(const char *name, int count, const int *weights,
     for (int i = 0; i < count; i++)
     {
         reap(pids[i]);
-        // 回收后集中输出，避免在创建期间打印扰动入队顺序。
+    }
+    // 全部回收后集中输出，避免干扰尚未完成的计算任务。
+    for (int i = 0; i < count; i++)
+    {
         cprintf("[TASK] task=%d pid=%d weight=%d arrival=%u status=0\n",
                 i + 1, pids[i], weights ? weights[i] : 1, arrivals[i]);
     }
@@ -61,11 +64,15 @@ static void run_tasks(const char *name, int count, const int *weights,
 
 static void benchmark(int task, int weight)
 {
+#ifndef SCHED_STATS
     unsigned int start = gettime_msec();
+#endif
     compute(30000000u * weight);
+#ifndef SCHED_STATS
     unsigned int finish = gettime_msec();
     cprintf("[TIME] task=%d pid=%d start=%u finish=%u\n",
             task, getpid(), start, finish);
+#endif
 }
 
 #endif

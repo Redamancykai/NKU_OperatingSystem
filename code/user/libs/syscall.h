@@ -3,6 +3,7 @@
 
 int sys_exit(int64_t error_code);
 int sys_fork(void);
+int sys_fork_with_estimate(uint32_t estimate);
 int sys_wait(int64_t pid, int *store);
 int sys_yield(void);
 int sys_kill(int64_t pid);
